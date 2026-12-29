@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -35,10 +36,40 @@ var (
 )
 
 type Client struct {
-	endpoint string
-	hosts    map[string]bool
-	cipher   cipher.AEAD
-	http     *http.Client
+	endpoint  string
+	hosts     map[string]bool
+	cipher    cipher.AEAD
+	iamCipher cipher.AEAD
+	iamRules  []iamRule
+	http      *http.Client
+}
+
+// Only trusted local configuration grants a group access to an unsigned URL.
+// A prefix must end on a directory boundary. Object names are decoded once.
+type iamRule struct {
+	VerifyOnly bool   `json:"verify_only,omitempty"`
+	Until      int64  `json:"until,omitempty"`
+	GroupID    int64  `json:"group_id"`
+	Bucket     string `json:"bucket"`
+	Prefix     string `json:"prefix,omitempty"`
+	Object     string `json:"object,omitempty"`
+}
+
+func validKey(key string) bool {
+	if len(key) == 0 || len(key) > 1024 || !utf8.ValidString(key) || strings.ContainsAny(key, "\\%?#") {
+		return false
+	}
+	for _, r := range key {
+		if r < 32 || r == 127 {
+			return false
+		}
+	}
+	for _, part := range strings.Split(key, "/") {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func Load(path string) (*Client, error) {
@@ -46,6 +77,8 @@ func Load(path string) (*Client, error) {
 		Endpoint string
 		Key      string
 		Hosts    []string
+		IAMKey   string    `json:"iam_key"`
+		IAMRules []iamRule `json:"iam_rules"`
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -84,13 +117,42 @@ func Load(path string) (*Client, error) {
 		}
 		hosts[h] = true
 	}
-	return &Client{
+	c := &Client{
 		endpoint: cfg.Endpoint, hosts: hosts, cipher: aead,
 		http: &http.Client{
 			Timeout:       220 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-	}, nil
+	}
+	if cfg.IAMKey != "" || len(cfg.IAMRules) != 0 {
+		iamKey, err := base64.StdEncoding.DecodeString(cfg.IAMKey)
+		if err != nil || len(iamKey) != 32 || bytes.Equal(key, iamKey) {
+			return nil, ErrConfig
+		}
+		block, err := aes.NewCipher(iamKey)
+		if err != nil {
+			return nil, ErrConfig
+		}
+		c.iamCipher, err = cipher.NewGCM(block)
+		if err != nil {
+			return nil, ErrConfig
+		}
+		for _, rule := range cfg.IAMRules {
+			known := false
+			for host := range hosts {
+				if bucket, _, _ := strings.Cut(host, "."); bucket == rule.Bucket {
+					known = true
+					break
+				}
+			}
+			if rule.GroupID <= 0 || rule.Until < 0 || !known || (rule.Prefix != "" && (!strings.HasSuffix(rule.Prefix, "/") || !validKey(strings.TrimSuffix(rule.Prefix, "/")))) ||
+				(rule.Object != "" && (rule.Prefix != "" || !validKey(rule.Object))) {
+				return nil, ErrConfig
+			}
+		}
+		c.iamRules = cfg.IAMRules
+	}
+	return c, nil
 }
 
 func (c *Client) Allows(u *url.URL) bool {
@@ -105,17 +167,51 @@ func (c *Client) Allows(u *url.URL) bool {
 	return false
 }
 
+// AllowsIAM deliberately excludes every query, including expired, empty or
+// malformed signatures. Never escalate a failed signed request to the role.
+func (c *Client) AllowsIAM(u *url.URL, groupID int64) bool {
+	return c.iamAllowed(u, groupID, false)
+}
+
+// AllowsIAMUpload also rejects diagnostic permissions before account selection.
+func (c *Client) AllowsIAMUpload(u *url.URL, groupID int64) bool {
+	return c.iamAllowed(u, groupID, true)
+}
+
+func (c *Client) iamAllowed(u *url.URL, groupID int64, upload bool) bool {
+	if c == nil || c.iamCipher == nil || groupID <= 0 || u == nil || u.Scheme != "https" || u.User != nil || u.Fragment != "" || u.Opaque != "" ||
+		u.RawQuery != "" || u.ForceQuery || !c.hosts[u.Host] || !strings.HasPrefix(u.Path, "/") || strings.Contains(strings.ToLower(u.EscapedPath()), "%2f") {
+		return false
+	}
+	key := strings.TrimPrefix(u.Path, "/")
+	if !validKey(key) || (!strings.HasSuffix(key, ".mp4") && !strings.HasSuffix(key, ".MP4")) {
+		return false
+	}
+	bucket, _, _ := strings.Cut(u.Host, ".")
+	for _, rule := range c.iamRules {
+		if (upload && rule.VerifyOnly) || (rule.Until != 0 && time.Now().Unix() >= rule.Until) {
+			continue
+		}
+		if rule.GroupID == groupID && rule.Bucket == bucket && strings.HasPrefix(key, rule.Prefix) && (rule.Object == "" || key == rule.Object) {
+			return true
+		}
+	}
+	return false
+}
+
 // A reference stays in memory only and is never serialized into the model request.
 type Object struct {
-	client *Client
-	source string
-	etag   string
-	size   int64
+	client     *Client
+	source     string
+	etag       string
+	size       int64
+	iamGroupID int64
 }
 
 func (o *Object) Size() int64 { return o.size }
 
 type job struct {
+	IAMGroupID  int64             `json:"iam_group_id,omitempty"`
 	Op          string            `json:"op"`
 	Expires     int64             `json:"expires"`
 	Source      string            `json:"source,omitempty"`
@@ -136,6 +232,7 @@ type result struct {
 
 type wire struct {
 	Box []byte `json:"box"`
+	IAM bool   `json:"iam,omitempty"`
 }
 
 // Every reply is independently encrypted, with the originating request nonce as AAD.
@@ -147,9 +244,16 @@ func (c *Client) call(ctx context.Context, j job) (result, error) {
 	if err != nil {
 		return out, ErrWorker
 	}
-	n := make([]byte, c.cipher.NonceSize())
+	aead := c.cipher
+	if j.IAMGroupID != 0 {
+		if c.iamCipher == nil || j.IAMGroupID < 0 {
+			return out, ErrSource
+		}
+		aead = c.iamCipher
+	}
+	n := make([]byte, aead.NonceSize())
 	_, _ = rand.Read(n)
-	body, err := json.Marshal(wire{c.cipher.Seal(n, n, plain, []byte(protocol))})
+	body, err := json.Marshal(wire{Box: aead.Seal(n, n, plain, []byte(protocol)), IAM: j.IAMGroupID != 0})
 	if err != nil {
 		return out, ErrWorker
 	}
@@ -171,10 +275,10 @@ func (c *Client) call(ctx context.Context, j job) (result, error) {
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 8193))
 	var w wire
-	if err != nil || len(data) > 8192 || json.Unmarshal(data, &w) != nil || len(w.Box) < len(n)+c.cipher.Overhead() {
+	if err != nil || len(data) > 8192 || json.Unmarshal(data, &w) != nil || len(w.Box) < len(n)+aead.Overhead() {
 		return out, ErrWorker
 	}
-	payload, err := c.cipher.Open(nil, w.Box[:len(n)], w.Box[len(n):], append([]byte(protocol+"/reply/"), n...))
+	payload, err := aead.Open(nil, w.Box[:len(n)], w.Box[len(n):], append([]byte(protocol+"/reply/"), n...))
 	if err != nil || json.Unmarshal(payload, &out) != nil {
 		return result{}, ErrWorker
 	}
@@ -184,7 +288,7 @@ func (c *Client) call(ctx context.Context, j job) (result, error) {
 			return result{}, ErrSource
 		case "too_large":
 			return result{}, ErrLarge
-		case "source_unavailable", "upload_failed", "network_error", "busy", "deadline":
+		case "source_unavailable", "upload_failed", "network_error", "busy", "deadline", "role_unavailable":
 			slog.Warn("video relay operation failed", "operation", j.Op, "reason", out.Status, "attempts", out.Attempts)
 		}
 		return result{}, ErrWorker
@@ -206,12 +310,18 @@ func (c *Client) Health(ctx context.Context) error {
 }
 
 func (c *Client) Inspect(ctx context.Context, u *url.URL) (*Object, error) {
-	if !c.Allows(u) {
+	return c.InspectForGroup(ctx, u, 0)
+}
+
+func (c *Client) InspectForGroup(ctx context.Context, u *url.URL, groupID int64) (*Object, error) {
+	if c.Allows(u) {
+		groupID = 0
+	} else if !c.AllowsIAM(u, groupID) {
 		return nil, ErrSource
 	}
 	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
-	out, err := c.call(ctx, job{Op: "inspect", Source: u.String()})
+	out, err := c.call(ctx, job{Op: "inspect", Source: u.String(), IAMGroupID: groupID})
 	if err != nil {
 		return nil, err
 	}
@@ -221,10 +331,16 @@ func (c *Client) Inspect(ctx context.Context, u *url.URL) (*Object, error) {
 	if out.Size < 24 || out.ETag == "" || len(out.ETag) > 192 {
 		return nil, ErrSource
 	}
-	return &Object{client: c, source: u.String(), etag: out.ETag, size: out.Size}, nil
+	return &Object{client: c, source: u.String(), etag: out.ETag, size: out.Size, iamGroupID: groupID}, nil
 }
 
 func (o *Object) Upload(ctx context.Context, u *url.URL, headers map[string]string) error {
+	if o != nil && o.iamGroupID != 0 {
+		source, err := url.Parse(o.source)
+		if err != nil || !o.client.iamAllowed(source, o.iamGroupID, true) {
+			return ErrSource
+		}
+	}
 	if o == nil || u == nil || u.Scheme != "https" || u.RawQuery == "" || u.User != nil || u.Fragment != "" ||
 		(!strings.HasSuffix(u.Host, ".oaiusercontent.com") && !strings.HasSuffix(u.Host, ".blob.core.windows.net")) {
 		return ErrWorker
@@ -236,7 +352,19 @@ func (o *Object) Upload(ctx context.Context, u *url.URL, headers map[string]stri
 			safe[h] = v
 		}
 	}
-	out, err := o.client.call(ctx, job{Op: "upload", Source: o.source, Size: o.size, ETag: o.etag, Destination: u.String(), Headers: safe})
+	return o.transfer(ctx, "upload", u.String(), safe)
+}
+
+// VerifyRead is an operator-only check. No destination or video bytes are returned.
+func (o *Object) VerifyRead(ctx context.Context) error {
+	if o == nil || o.iamGroupID <= 0 {
+		return ErrSource
+	}
+	return o.transfer(ctx, "verify", "", nil)
+}
+
+func (o *Object) transfer(ctx context.Context, op, destination string, headers map[string]string) error {
+	out, err := o.client.call(ctx, job{Op: op, Source: o.source, Size: o.size, ETag: o.etag, Destination: destination, Headers: headers, IAMGroupID: o.iamGroupID})
 	if err != nil {
 		return err
 	}

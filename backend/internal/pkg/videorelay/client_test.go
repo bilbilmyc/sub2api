@@ -50,6 +50,52 @@ func TestVideoRelayPolicy(t *testing.T) {
 	require.ErrorIs(t, (&Object{client: c}).Upload(t.Context(), &url.URL{Scheme: "https", Host: "example.org", RawQuery: "sig=x"}, nil), ErrWorker)
 }
 
+func TestVideoRelayIAMPolicy(t *testing.T) {
+	path := configFile(t, "https://relay.example.org/jobs", testHost)
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var cfg map[string]any
+	require.NoError(t, json.Unmarshal(raw, &cfg))
+	load := func() (*Client, error) {
+		data, err := json.Marshal(cfg)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, data, 0600))
+		return Load(path)
+	}
+	cfg["iam_rules"] = []iamRule{{GroupID: 51, Bucket: "demo", Prefix: "movies/"}, {GroupID: 52, Bucket: "demo", Object: "movies/片段 1.mp4", VerifyOnly: true}, {GroupID: 53, Bucket: "demo", Until: 1}}
+	_, err = load()
+	require.ErrorIs(t, err, ErrConfig)
+	cfg["iam_key"] = cfg["key"]
+	_, err = load()
+	require.ErrorIs(t, err, ErrConfig)
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	cfg["iam_key"] = key
+	c, err := load()
+	require.NoError(t, err)
+	base := "https://" + testHost + "/"
+	u, err := url.Parse(base + "movies/片段%201.mp4")
+	require.NoError(t, err)
+	require.True(t, c.AllowsIAMUpload(u, 51))
+	require.False(t, c.Allows(u))
+	require.True(t, c.AllowsIAM(u, 52))
+	require.False(t, c.AllowsIAMUpload(u, 52))
+	require.False(t, c.AllowsIAM(u, 53))
+	require.False(t, c.AllowsIAM(u, 0))
+	other, _ := url.Parse(base + "movies/other.mp4")
+	require.False(t, c.AllowsIAM(other, 52))
+	for _, suffix := range []string{"movies/bad.mp4?", "movies/bad.mp4?X-Tos-Signature=expired", "movies/bad.mp4?x=1", "movies/../x.mp4", "movies/%2E%2e/x.mp4", "movies/a%2fb.mp4", "movies/a%252fb.mp4", "movies/test.txt", "movies/a%00.mp4", "movies/a%5Cb.mp4", "movies//a.mp4", "movies/a.mp4#f", "movies-other/a.mp4"} {
+		target, err := url.Parse(base + suffix)
+		require.NoError(t, err)
+		require.False(t, c.AllowsIAM(target, 51), suffix)
+	}
+	for _, rule := range []iamRule{{Bucket: "demo"}, {GroupID: 1, Bucket: "unknown"}, {GroupID: 2, Bucket: "demo", Prefix: "movies"}, {GroupID: 3, Bucket: "demo", Prefix: "movies/", Object: "other.mp4"}} {
+		cfg["iam_rules"] = []iamRule{rule}
+		_, err := load()
+		require.ErrorIs(t, err, ErrConfig)
+	}
+}
+
 func TestVideoRelayAuthenticatedReceipt(t *testing.T) {
 	const size = 112 << 20
 	var c *Client
@@ -105,7 +151,7 @@ func TestVideoRelayAuthenticatedReceipt(t *testing.T) {
 		data, _ := json.Marshal(out)
 		n := make([]byte, 12)
 		_, _ = rand.Read(n)
-		reply, _ := json.Marshal(wire{c.cipher.Seal(n, n, data, append([]byte(protocol+"/reply/"), nonce...))})
+		reply, _ := json.Marshal(wire{Box: c.cipher.Seal(n, n, data, append([]byte(protocol+"/reply/"), nonce...))})
 		if j.Op == "health" {
 			previous = reply
 		}

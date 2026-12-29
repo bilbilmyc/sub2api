@@ -18,9 +18,11 @@ func main() {
 	config := flag.String("config", os.Getenv("GATEWAY_CODEX_VIDEO_RELAY_CONFIG"), "private relay configuration")
 	count := flag.Int("count", 1, "number of checks")
 	interval := flag.Duration("interval", time.Minute, "pause between checks")
-	source := flag.String("source-file", "", "inspect a signed TOS URL from a private file instead")
+	source := flag.String("source-file", "", "check only TOS via a URL in a private file, without contacting OpenAI")
+	group := flag.Int64("group-id", 0, "authorized isolated group for an unsigned TOS source")
+	full := flag.Bool("read-all", false, "verify the complete IAM read in the function, without uploading")
 	flag.Parse()
-	if *count < 1 || *interval < time.Second {
+	if *count < 1 || *interval < time.Second || *group < 0 || (*group != 0 && *source == "") || (*full && (*group == 0 || *count != 1)) {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -35,18 +37,26 @@ func main() {
 			time.Sleep(*interval)
 		}
 		start := time.Now()
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		timeout := 25 * time.Second
+		if *full {
+			timeout = 255 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		if *source == "" {
 			err = c.Health(ctx)
 		} else {
 			raw, readErr := os.ReadFile(*source)
 			u, parseErr := url.Parse(strings.TrimSpace(string(raw)))
-			if readErr != nil || parseErr != nil || !c.Allows(u) {
+			if readErr != nil || parseErr != nil || (!c.Allows(u) && !c.AllowsIAM(u, *group)) || (*full && !c.AllowsIAM(u, *group)) {
 				cancel()
 				fmt.Fprintln(os.Stderr, "invalid TOS source")
 				os.Exit(2)
 			}
-			_, err = c.Inspect(ctx, u)
+			var object *videorelay.Object
+			object, err = c.InspectForGroup(ctx, u, *group)
+			if err == nil && *full {
+				err = object.VerifyRead(ctx)
+			}
 		}
 		cancel()
 		status := "ok"

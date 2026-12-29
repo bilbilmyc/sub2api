@@ -18,6 +18,8 @@ import (
 type URLInput struct {
 	ID     string
 	target *url.URL
+	// Bound by the authenticated API key, never by a field in the request.
+	iamGroupID int64
 }
 
 // DownloadError contains only public constants. Never wrap errors containing
@@ -91,10 +93,19 @@ func (d *Downloader) Prepare(body []byte, groupID *int64) ([]byte, *URLInput, *D
 				return nil, nil, invalidURL
 			}
 			u, err := url.Parse(link)
-			if err != nil || (!d.allowedURL(u) && !d.relay.Allows(u)) {
+			if err != nil {
 				return nil, nil, invalidURL
 			}
 			input = &URLInput{ID: "file-" + uuid.NewString(), target: u}
+			if !d.allowedURL(u) && !d.relay.Allows(u) {
+				if d.relay == nil || !isTOS(u) || u.RawQuery != "" || u.ForceQuery {
+					return nil, nil, invalidURL
+				}
+				if groupID == nil || len(d.groups) == 0 || !d.relay.AllowsIAMUpload(u, *groupID) {
+					return nil, nil, &DownloadError{http.StatusForbidden, "video_iam_denied", "Unsigned video access is not allowed for this group and source"}
+				}
+				input.iamGroupID = *groupID
+			}
 			parts[i] = map[string]string{"type": "input_video_reference", "execution": "server", "file_id": input.ID}
 		}
 	}

@@ -27,6 +27,7 @@ const relayBucket = "demo.tos-cn-beijing.ivolces.com"
 type relayTransport struct {
 	t          *testing.T
 	cipher     cipher.AEAD
+	iam        bool
 	operations []string
 	broken     bool
 }
@@ -40,11 +41,18 @@ func (rt *relayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	require.NotContains(t, string(body), "private-marker")
 	require.Empty(t, req.Header.Get("Authorization"))
 	require.Empty(t, req.Header.Get("Cookie"))
+	require.Equal(t, rt.iam, gjson.GetBytes(body, "iam").Bool())
 	box, err := base64.StdEncoding.DecodeString(gjson.GetBytes(body, "box").String())
 	require.NoError(t, err)
 	job, err := rt.cipher.Open(nil, box[:12], box[12:], []byte("sub2-video-v1"))
 	require.NoError(t, err)
 	require.Contains(t, gjson.GetBytes(job, "source").String(), "private-marker")
+	if rt.iam {
+		require.Equal(t, int64(7100), gjson.GetBytes(job, "iam_group_id").Int())
+		require.NotContains(t, gjson.GetBytes(job, "source").String(), "?")
+	} else {
+		require.False(t, gjson.GetBytes(job, "iam_group_id").Exists())
+	}
 	op := gjson.GetBytes(job, "op").String()
 	rt.operations = append(rt.operations, op)
 	result := map[string]any{"status": "ok", "size": 120085495, "attempts": 1, "etag": "version1"}
@@ -63,6 +71,62 @@ func (rt *relayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	reply, err := json.Marshal(map[string][]byte{"box": rt.cipher.Seal(nonce, nonce, raw, append([]byte("sub2-video-v1/reply/"), box[:12]...))})
 	require.NoError(t, err)
 	return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(reply)), Header: http.Header{}}, nil
+}
+
+func TestVideoRelayIAMGroup(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		group  int64
+		path   string
+		verify bool
+		code   int
+	}{
+		{"approved", 7100, "private-marker/clip.mp4", false, 200},
+		{"wrong key group", 7101, "private-marker/clip.mp4", false, 403},
+		{"sibling prefix", 7100, "private-marker-other/clip.mp4", false, 403},
+		{"diagnostic only", 7100, "private-marker/clip.mp4", true, 403},
+		{"empty signature", 7100, "private-marker/clip.mp4?X-Tos-Signature=", false, 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, iamKey := make([]byte, 32), make([]byte, 32)
+			_, _ = rand.Read(key)
+			_, _ = rand.Read(iamKey)
+			cfg, err := json.Marshal(map[string]any{
+				"endpoint": "https://relay.example.org/transfer", "hosts": []string{relayBucket},
+				"key": key, "iam_key": iamKey,
+				"iam_rules": []map[string]any{{"group_id": tc.group, "bucket": "demo", "prefix": "private-marker/", "verify_only": tc.verify}},
+			})
+			require.NoError(t, err)
+			path := filepath.Join(t.TempDir(), "relay.json")
+			require.NoError(t, os.WriteFile(path, cfg, 0600))
+			relay, err := videorelay.Load(path)
+			require.NoError(t, err)
+			block, err := aes.NewCipher(iamKey)
+			require.NoError(t, err)
+			aead, err := cipher.NewGCM(block)
+			require.NoError(t, err)
+			rt := &relayTransport{t: t, cipher: aead, iam: true}
+			relay.SetTransportForTest(rt)
+			h := newVideoRouteHarness(t, true, service.PlatformOpenAI, []service.Account{newOAuthVideoTestAccount(301, 1, nil)}, videoRouteOptions{urlHosts: []string{"*"}, relay: relay})
+			cdn := new(videoCDN)
+			h.handler.SetVideoTransportForTest(cdn)
+			body := strings.Replace(urlRequest, "cdn.example.org/demo.mp4?sig=private-marker", relayBucket+"/"+tc.path, 1)
+			w := sendVideoURL(t, h, body)
+			require.Equal(t, tc.code, w.Code, w.Body.String())
+			require.Zero(t, cdn.gets)
+			if tc.code != 200 {
+				require.Empty(t, rt.operations)
+				require.Empty(t, h.upstream.snapshot())
+				return
+			}
+			require.Equal(t, []string{"inspect", "upload"}, rt.operations)
+			require.Contains(t, w.Body.String(), "Video verified on account 301")
+			for _, call := range h.upstream.snapshot() {
+				require.NotEqual(t, http.MethodPut, call.method)
+				require.NotContains(t, string(call.body), relayBucket)
+			}
+		})
+	}
 }
 
 func TestVideoRelayRoute(t *testing.T) {

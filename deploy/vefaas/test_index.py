@@ -9,6 +9,7 @@ import struct
 import time
 import unittest
 from unittest.mock import Mock, patch
+from urllib.parse import quote, urlsplit
 
 import index as worker
 
@@ -40,6 +41,73 @@ def response(status, headers, data=b""):
 
 
 class RelayTest(unittest.TestCase):
+    def test_iam_read_only(self):
+        context = Mock(
+            access_key_id="example",
+            secret_access_key="dummy",
+            session_token="temporary",
+        )
+        public = HOST.replace(".ivolces.", ".volces.")
+        name = "clips/样片 1.mp4"
+        url = "https://" + public + "/" + quote(name)
+        rule = {"group_id": 5, "bucket": "demo", "object": name, "verify_only": True}
+        job = {"op": "inspect", "source": url, "iam_group_id": 5}
+        hosts = {public, HOST}
+        signed = worker.iam_source(job, hosts, [rule], context)
+        self.assertEqual(urlsplit(signed).hostname, HOST)
+        self.assertIn("X-Tos-Signature=", signed)
+        self.assertIn("X-Tos-Security-Token=", signed)
+        with self.assertRaises(worker.Rejected):
+            worker.iam_source(job, hosts, [rule], None)
+        for invalid in (
+            [],
+            [{**rule, "until": 1}],
+            [{**rule, "group_id": 6}],
+            [{**rule, "bucket": "other"}],
+            [{**rule, "object": "another.mp4"}],
+        ):
+            with self.assertRaises(worker.Rejected):
+                worker.iam_source(job, hosts, invalid, context)
+        for invalid in (
+            {**job, "op": "upload"},
+            {**job, "source": url + "?X-Tos-Signature=stale"},
+            {**job, "source": url + "?"},
+            {**job, "source": url.replace("clips/", "%2e%2e/")},
+            {**job, "source": url.replace("clips/", "clips%2F")},
+        ):
+            with self.assertRaises(worker.Rejected):
+                worker.iam_source(invalid, hosts, [rule], context)
+        data = clip()
+        src = response(200, {"ETag": "etag", "Content-Length": str(len(data))}, data)
+        with patch("index.http.client.HTTPSConnection", return_value=src) as connect:
+            out = worker.execute(
+                {**job, "op": "verify", "etag": "etag", "size": len(data)},
+                hosts,
+                "",
+                [rule],
+                context,
+            )
+            self.assertEqual(out["sha256"], hashlib.sha256(data).hexdigest())
+            self.assertEqual(connect.call_count, 1)
+            self.assertEqual(connect.call_args.args[0], HOST)
+            self.assertEqual(src.request.call_args.args[0], "GET")
+            self.assertNotIn("source", out)
+            self.assertNotIn("temporary", str(out))
+
+    def test_iam_requires_independent_key_and_permission(self):
+        key = os.urandom(32)
+        for iam, job in [(False, {"iam_group_id": 5}), (True, {})]:
+            c = worker.AES.new(key, worker.AES.MODE_GCM, nonce=os.urandom(12))
+            c.update(worker.PROTOCOL)
+            data, tag = c.encrypt_and_digest(
+                json.dumps(
+                    {**job, "op": "inspect", "expires": int(time.time()) + 40}
+                ).encode()
+            )
+            event = {"box": base64.b64encode(c.nonce + data + tag).decode(), "iam": iam}
+            with self.assertRaises(ValueError):
+                worker.unpack(event, key)
+
     def test_auth_expiry_replay(self):
         key = os.urandom(32)
 

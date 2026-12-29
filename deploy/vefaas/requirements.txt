@@ -1,1 +1,2 @@
 pycryptodomex==3.23.0
+tos==2.9.3

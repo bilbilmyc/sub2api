@@ -11,7 +11,7 @@ import struct
 import threading
 import time
 from pathlib import Path
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from Cryptodome.Cipher import AES
 
@@ -32,7 +32,7 @@ def require(ok, reason="invalid_source"):
         raise Rejected(reason)
 
 
-def unpack(event, key):
+def envelope(event):
     if (
         not isinstance(event, dict)
         or event.get("httpMethod", event.get("method", "POST")) != "POST"
@@ -43,6 +43,13 @@ def unpack(event, key):
         if event.get("isBase64Encoded"):
             data = base64.b64decode(data, validate=True)
         event = data if isinstance(data, dict) else json.loads(data)
+    if not isinstance(event, dict) or type(event.get("iam", False)) is not bool:
+        raise ValueError()
+    return event
+
+
+def unpack(event, key):
+    event = envelope(event)
     encoded = event["box"]
     if not isinstance(encoded, str) or len(encoded) > 49152:
         raise ValueError()
@@ -53,6 +60,8 @@ def unpack(event, key):
     job = json.loads(cipher.decrypt_and_verify(buf[12:-16], buf[-16:]))
     now = int(time.time())
     if not isinstance(job, dict) or not now < job["expires"] <= now + 90:
+        raise ValueError()
+    if event.get("iam", False) != ("iam_group_id" in job):
         raise ValueError()
     # Limit duplicate events within one warm instance. Conditional PUT also
     # protects an already-created destination across instances.
@@ -100,6 +109,74 @@ def endpoint(raw, hosts=None):
             )
         )
     return u.hostname, u.path + "?" + u.query
+
+
+def iam_source(job, hosts, rules, context):
+    """Resolve a strictly unsigned MP4 with request-scoped veFaaS credentials."""
+    gid = job["iam_group_id"]
+    require(
+        type(gid) is int and gid > 0 and job["op"] in ("inspect", "verify", "upload")
+    )
+    raw = job["source"]
+    require(isinstance(raw, str) and 0 < len(raw) <= 8192 and raw.isascii())
+    require(not re.search(r"[\x00-\x20\x7f?#\\]|%2[fF]|%(?![0-9a-fA-F]{2})", raw))
+    u = urlsplit(raw)
+    require(u.scheme == "https" and u.netloc == u.hostname and u.netloc in hosts)
+    match = re.fullmatch(
+        r"([a-z0-9][a-z0-9-]{1,61}[a-z0-9])\.tos-([a-z0-9-]+)\.i?volces\.com", u.netloc
+    )
+    require(match and u.path.startswith("/"))
+    bucket, region = match.groups()
+    key = unquote(u.path[1:], errors="strict")
+    require(0 < len(key.encode()) <= 1024 and key.endswith((".mp4", ".MP4")))
+    require(not re.search(r"[\x00-\x1f\x7f%?#\\]", key))
+    require(all(p not in ("", ".", "..") for p in key.split("/")))
+    # The request cannot supply or broaden these deployment-time scopes.
+    require(
+        any(
+            rule.get("group_id") == gid
+            and rule.get("bucket") == bucket
+            and key.startswith(rule.get("prefix", ""))
+            and rule.get("object", key) == key
+            and (not rule.get("verify_only") or job["op"] in ("inspect", "verify"))
+            and ("until" not in rule or time.time() < rule["until"])
+            for rule in rules
+        )
+    )
+    internal = f"{bucket}.tos-{region}.ivolces.com"
+    host = internal if internal in hosts else u.hostname
+    sts = [
+        getattr(context, k, None)
+        for k in ("access_key_id", "secret_access_key", "session_token")
+    ]
+    require(all(isinstance(x, str) and x for x in sts), "role_unavailable")
+    try:
+        # The SDK signs locally. Our existing HTTPS reader still pins the
+        # exact host, enforces ranges/ETag and never follows redirects.
+        import tos
+
+        client = tos.TosClientV2(
+            sts[0],
+            sts[1],
+            "https://" + host.split(".", 1)[1],
+            region,
+            security_token=sts[2],
+            dns_cache_time=0,
+        )
+        try:
+            signed = client.pre_signed_url(
+                tos.HttpMethodType.Http_Method_Get, bucket, key, expires=300
+            ).signed_url
+        finally:
+            client.close()
+    except Exception:  # noqa: BLE001 - redact third-party signing failures
+        # Never log SDK errors: the exception may contain the signed URL.
+        raise Rejected("role_unavailable") from None
+    require(
+        urlsplit(signed).hostname == host
+        and unquote(urlsplit(signed).path) == "/" + key
+    )
+    return signed
 
 
 def check_track(buf):
@@ -251,7 +328,13 @@ def wait_continue(sock):
 
 def put_once(job, hosts, deadline):
     src_host, src_path = endpoint(job["source"], hosts)
-    dst_host, dst_path = endpoint(job["destination"])
+    verify = job["op"] == "verify"
+    if verify:
+        require(
+            "iam_group_id" in job and "destination" not in job and "headers" not in job
+        )
+    else:
+        dst_host, dst_path = endpoint(job["destination"])
     size = job["size"]
     require(0 < size <= LIMIT, "too_large")
     headers = job.get("headers", {}).copy()
@@ -283,7 +366,7 @@ def put_once(job, hosts, deadline):
     )
     headers.setdefault("content-type", "video/mp4")
     src = http.client.HTTPSConnection(src_host, timeout=20)
-    dst = http.client.HTTPSConnection(dst_host, timeout=30)
+    dst = None if verify else http.client.HTTPSConnection(dst_host, timeout=30)
     try:
         src.request(
             "GET",
@@ -298,8 +381,9 @@ def put_once(job, hosts, deadline):
             and not obj.getheader("Transfer-Encoding")
             and obj.getheader("Content-Encoding", "identity") == "identity"
         )
-        dst.request("PUT", dst_path, headers=headers)
-        wait_continue(dst.sock)
+        if dst is not None:
+            dst.request("PUT", dst_path, headers=headers)
+            wait_continue(dst.sock)
         digest = hashlib.sha256()
         sent = 0
         while sent < size:
@@ -307,11 +391,13 @@ def put_once(job, hosts, deadline):
             part = obj.read(min(size - sent, CHUNK))
             if not part:
                 raise EOFError()
-            dst.send(part)
+            if dst is not None:
+                dst.send(part)
             digest.update(part)
             sent += len(part)
-        reply = dst.getresponse()
-        check_status(reply.status, 201, "upload_failed")
+        if dst is not None:
+            reply = dst.getresponse()
+            check_status(reply.status, 201, "upload_failed")
         return {
             "status": "ok",
             "size": sent,
@@ -320,15 +406,23 @@ def put_once(job, hosts, deadline):
         }
     finally:
         src.close()
-        dst.close()
+        if dst is not None:
+            dst.close()
 
 
-def execute(job, hosts, probe_host):
+def execute(job, hosts, probe_host, rules=(), context=None):
     deadline = time.monotonic() + 172
     attempts = 0
+    original = job
     while attempts < 3:
         attempts += 1
         try:
+            if "iam_group_id" in job:
+                # Sign separately for each invocation. Never return the URL.
+                job = {
+                    **original,
+                    "source": iam_source(original, hosts, rules, context),
+                }
             if job["op"] == "health":
                 # TLS + HTTP reachability only. The real upload is the write check.
                 require(
@@ -349,7 +443,7 @@ def execute(job, hosts, probe_host):
                     conn.close()
             elif job["op"] == "inspect":
                 result = inspect_mp4(*endpoint(job["source"], hosts))
-            elif job["op"] == "upload":
+            elif job["op"] in ("upload", "verify"):
                 result = put_once(job, hosts, deadline)
             else:
                 raise Rejected("invalid_source")
@@ -369,9 +463,16 @@ def handler(event, context):
     # Never include exceptions, events, signed links or response bodies in logs.
     try:
         cfg = json.loads((ROOT / "runtime.json").read_bytes())
-        key = base64.b64decode(cfg["key"], validate=True)
-        nonce, job = unpack(event, key)
-        result = execute(job, set(cfg["hosts"]), cfg["probe_host"])
+        msg = envelope(event)
+        key = base64.b64decode(
+            cfg["iam_key" if msg.get("iam") else "key"], validate=True
+        )
+        if len(key) != 32 or (msg.get("iam") and key == base64.b64decode(cfg["key"])):
+            raise ValueError()
+        nonce, job = unpack(msg, key)
+        result = execute(
+            job, set(cfg["hosts"]), cfg["probe_host"], cfg.get("iam_rules", ()), context
+        )
         cipher = AES.new(key, AES.MODE_GCM, nonce=os.urandom(12))
         cipher.update(PROTOCOL + b"/reply/" + nonce)
         ciphertext, tag = cipher.encrypt_and_digest(json.dumps(result).encode())

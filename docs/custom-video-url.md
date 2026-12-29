@@ -7,6 +7,7 @@
 | 原有 `POST /v1/files` + `file_id` | 客户端 → Sub2API → 上游，原有删除接口保留 | 32 MiB |
 | 普通 HTTPS 直链 | 媒体站 → Sub2API 临时文件 → 上游，支持 OAuth 和已启用桥接的 API Key | 32 MiB |
 | 已配置的 TOS 签名链接 | TOS → veFaaS → OpenAI 文件存储，仅直连 OpenAI OAuth | 256 MiB |
+| 已授权分组的 TOS 无签名链接 | veFaaS 用函数角色读取私有对象，再复用相同上传流程 | 256 MiB |
 
 ## 火山 TOS 整片中转
 
@@ -24,7 +25,19 @@ GATEWAY_CODEX_VIDEO_RELAY_CONFIG=/run/secrets/relay.json
 2. 函数按 ETag 读取整片，边读边向签名目标 PUT，每块 256 KiB。Sub2API 仅发送加密的控制消息，函数不接收账号登录凭证或桶密钥。上传失败时不回退到本机下载。
 3. Sub2API 验证回执后再确认上传，复用同一账号完成视频读取和问答。模型按需查看画面，网关仍有工具返回帧、推理和文本流量。理解接口返回文字、工具记录及用量，不生成新视频。
 
-普通 URL 的主机列表与中转名单独立。启用中转后，标准 TOS 桶域名必须匹配中转名单并带签名，普通下载的通配符或重定向不能绕过。内网 TOS 域名始终禁止从 Sub2API 直接下载。中转需要明确配置分组，否则启动失败。预检或签名错误检查 `invalid_video_source`、`invalid_video_url`，超限返回 413，通信异常可用下方部署说明中的命令排查。若需停用全部 URL 功能，设置 `GATEWAY_CODEX_VIDEO_URL_ENABLED=false` 并重启，原上传接口不受影响。
+普通 URL 的主机列表与中转名单独立。启用中转后，标准 TOS 桶域名必须匹配中转名单并通过签名或下述 IAM 校验，普通下载的通配符或重定向不能绕过。内网 TOS 域名始终禁止从 Sub2API 直接下载。中转需要明确配置分组，否则启动失败。预检或签名错误检查 `invalid_video_source`、`invalid_video_url`，超限返回 413。设置 `GATEWAY_CODEX_VIDEO_URL_ENABLED=false` 并重启可停用 URL 通道，原上传接口不受影响。
+
+### 可选的无签名 TOS URL
+
+沿用同一个请求，设置 `video_url` 为标准桶域名的 HTTPS 对象地址，例如 `https://example-bucket.tos-cn-beijing.volces.com/clips/demo.mp4`。路径支持中文和空格，建议对各路径段做一次 URL 编码。仅支持以 `.mp4` 或 `.MP4` 结尾的对象。不要附带查询参数、片段、路径跳转、编码斜线或二次编码。
+
+权限默认关闭，需同时满足以下条件。
+
+- 服务器根据认证后的用户 Key 获取分组 ID。该 ID 必须在 `GATEWAY_CODEX_VIDEO_URL_GROUP_IDS` 中，客户端不能自行指定。
+- 应用和函数都要配置独立的 `iam_key`、匹配分组和桶的 `iam_rules`，以及精确主机名。可限制到某个前缀或单个文件。[函数角色、规则与验证命令](../deploy/vefaas/README.md)
+- 仅诊断的 `verify_only` 规则不能用于问答。网关拒绝越权的无签名地址时返回 403 和 `video_iam_denied`，不会去选择账号。带查询参数的地址只能走原来的签名分支，失效时不会切换成 IAM。
+
+同组用户共享组内授权范围。隔离多租户时按分组分别指定桶或目录，避免给普通用户所在分组授权整个业务桶。
 
 ## 可选的普通公网直链
 
