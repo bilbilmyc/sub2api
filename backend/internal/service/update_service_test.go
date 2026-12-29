@@ -360,3 +360,15 @@ func TestUpdateServicePerformUpdateAndImmediateRollbackUsesCanonicalExePath(t *t
 	_, err = os.Stat(exePath + ".backup")
 	require.True(t, os.IsNotExist(err))
 }
+
+func TestCustomImagePreservesUpdateNoticeButRejectsBinaryReplacement(t *testing.T) {
+	client := &updateServiceGitHubClientStub{release: &GitHubRelease{TagName: "v0.2.34"}}
+	s := NewUpdateService(&updateServiceCacheStub{}, client, "0.2.33-ct.1.1-abc", "custom")
+	info, err := s.CheckUpdate(t.Context(), true)
+	require.NoError(t, err)
+	require.True(t, info.HasUpdate)
+	require.Equal(t, "custom", info.BuildType)
+	require.ErrorIs(t, s.PerformUpdate(t.Context()), ErrCustomImageUpdate)
+	require.ErrorIs(t, s.Rollback(), ErrCustomImageUpdate)
+	require.ErrorIs(t, s.RollbackToVersion(t.Context(), "v0.2.32"), ErrCustomImageUpdate)
+}
