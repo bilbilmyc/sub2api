@@ -1,0 +1,57 @@
+name: Custom image
+
+# 仅为 custom 已收录的提交手动打镜像，不触发官方 v* 发布或生产部署。
+on:
+  push:
+    tags: ['ct-image-*']
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    if: github.repository == 'bilbilmyc/sub2api'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check source and derive a unique image tag
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/custom
+          version="$(cat backend/cmd/server/VERSION)-ct.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}-${GITHUB_SHA:0:12}"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "IMAGE=ghcr.io/$GITHUB_REPOSITORY:$version" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: ${{ env.IMAGE }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ env.VERSION }}
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            COMMIT=${{ github.sha }}
+            GOPROXY=https://proxy.golang.org,direct
+            GOSUMDB=sum.golang.org
+      - name: Verify binary without a network
+        run: |
+          docker run --rm --network none --entrypoint /app/sub2api "$IMAGE" -version 2>&1 | grep -F "$VERSION (commit: $GITHUB_SHA,"
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push to GHCR and report digest
+        run: |
+          docker push "$IMAGE"
+          digest="$(docker buildx imagetools inspect "$IMAGE" | awk '/^Digest:/ {print $2}')"
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf '%s\n%s@%s\n' "$IMAGE" "${IMAGE%:*}" "$digest" | tee -a "$GITHUB_STEP_SUMMARY"
