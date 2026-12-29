@@ -844,6 +844,9 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 	if s.httpUpstream == nil {
 		return nil, s.writeOpenAIVideoLocalError(c, http.StatusBadGateway, "upstream_error", "Video upstream client is not configured", errors.New("httpUpstream is nil"))
 	}
+	if account.Type != AccountTypeOAuth && openaivideo.RequestSource(ctx).IsRelayed() {
+		return nil, s.writeOpenAIVideoLocalError(c, http.StatusUnprocessableEntity, "invalid_request_error", "TOS relay requires an OpenAI OAuth account", openaivideo.ErrUnsupported)
+	}
 	if account.Type == AccountTypeAPIKey {
 		return s.forwardOpenAIAPIKeyVideoRead(ctx, c, account, body, startTime)
 	}

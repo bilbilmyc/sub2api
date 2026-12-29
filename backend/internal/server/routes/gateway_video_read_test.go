@@ -18,6 +18,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/videorelay"
 	servermiddleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -295,6 +296,10 @@ func (r *videoRouteAccountRepo) ListModelAvailabilityCandidates(_ context.Contex
 }
 
 func (r *videoRouteAccountRepo) SetError(context.Context, int64, string) error { return nil }
+
+// Real Codex SSE responses can carry usage headers. Keep the snapshot write
+// local in this isolated gateway harness, including its asynchronous path.
+func (r *videoRouteAccountRepo) UpdateExtra(context.Context, int64, map[string]any) error { return nil }
 func (r *videoRouteAccountRepo) SetRateLimited(context.Context, int64, time.Time) error {
 	return nil
 }
@@ -667,6 +672,7 @@ type videoRouteHarness struct {
 }
 
 type videoRouteOptions struct {
+	relay         *videorelay.Client
 	urlHosts      []string
 	moderationSvc *service.ContentModerationService
 	channelSvc    *service.ChannelService
@@ -733,7 +739,8 @@ func newVideoRouteHarness(t *testing.T, bridgeEnabled bool, groupPlatform string
 	var opt videoRouteOptions
 	if len(opts) > 0 {
 		opt = opts[0]
-		cfg.Gateway.CodexVideoURLEnabled = len(opt.urlHosts) > 0
+		cfg.Gateway.CodexVideoURLEnabled = len(opt.urlHosts) > 0 || opt.relay != nil
+		cfg.Gateway.VideoRelay = opt.relay
 		cfg.Gateway.CodexVideoURLAllowedHosts = opt.urlHosts
 		cfg.Gateway.CodexVideoURLGroupIDs = []int64{7100}
 		cfg.Gateway.CodexVideoURLTempDir = t.TempDir()

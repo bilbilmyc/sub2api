@@ -29,7 +29,7 @@ type DownloadError struct {
 }
 
 var (
-	invalidURL      = &DownloadError{400, "invalid_video_url", "Expected one allowed public HTTPS video_url, without file_id"}
+	invalidURL      = &DownloadError{400, "invalid_video_url", "Expected one allowed HTTPS video_url, without file_id"}
 	disabledURL     = &DownloadError{403, "video_url_disabled", "URL video input is not enabled for this group"}
 	downloadFailed  = &DownloadError{400, "video_download_failed", "Could not download the video"}
 	downloadTimeout = &DownloadError{504, "video_download_timeout", "Video download timed out"}
@@ -46,6 +46,11 @@ var escapedURLKey = regexp.MustCompile(`(?i)"(?:v|\\u0076)(?:i|\\u0069)(?:d|\\u0
 
 func hasURLKey(body []byte) bool {
 	return bytes.Contains(body, []byte(`"video_url"`)) || (bytes.Contains(body, unicodeASCIIEscapeMarkerBytes) && escapedURLKey.Match(body))
+}
+
+func isTOS(u *url.URL) bool {
+	h := strings.ToLower(u.Hostname())
+	return strings.Contains(h, ".tos-") && (strings.HasSuffix(h, ".ivolces.com") || strings.HasSuffix(h, ".volces.com"))
 }
 
 // Prepare does no network I/O. Replace the whole reference before auditing,
@@ -86,7 +91,7 @@ func (d *Downloader) Prepare(body []byte, groupID *int64) ([]byte, *URLInput, *D
 				return nil, nil, invalidURL
 			}
 			u, err := url.Parse(link)
-			if err != nil || !d.allowedURL(u) {
+			if err != nil || (!d.allowedURL(u) && !d.relay.Allows(u)) {
 				return nil, nil, invalidURL
 			}
 			input = &URLInput{ID: "file-" + uuid.NewString(), target: u}

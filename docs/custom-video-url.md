@@ -1,8 +1,32 @@
 # custom 分支 · 视频 URL 与镜像发布
 
-基于官方 v0.2.33，保留原有 `POST /v1/files`、`file_id` 和删除接口。在 OpenAI 分组的非流式 `POST /v1/responses` 中，用户也可以提供一个 HTTPS MP4 链接。这个字段是本项目的扩展。原有 OAuth 抽帧和 API Key 上游中继共用一份下载结果。
+基于官方 v0.2.33，在 OpenAI 分组的非流式 `POST /v1/responses` 中支持一个 HTTPS MP4 链接。`video_url` 是本项目的扩展。
 
-## 开启前
+| 输入 | 完整 MP4 的传输路径 | 单片上限 |
+| --- | --- | --- |
+| 原有 `POST /v1/files` + `file_id` | 客户端 → Sub2API → 上游，原有删除接口保留 | 32 MiB |
+| 普通 HTTPS 直链 | 媒体站 → Sub2API 临时文件 → 上游，支持 OAuth 和已启用桥接的 API Key | 32 MiB |
+| 已配置的 TOS 签名链接 | TOS → veFaaS → OpenAI 文件存储，仅直连 OpenAI OAuth | 256 MiB |
+
+## 火山 TOS 整片中转
+
+先按 [部署说明](../deploy/vefaas/README.md) 准备私有配置。把它只读挂载到容器，允许应用用户读取。保留原有账号或渠道的 `video_read` 权限，关闭该 OAuth 账号的自动透传。只开放 TOS 时使用以下持久化环境变量，把 42 换成实际分组。保留挂载和环境变量，后续只替换镜像即可。
+
+```dotenv
+GATEWAY_CODEX_VIDEO_URL_ENABLED=true
+GATEWAY_CODEX_VIDEO_URL_GROUP_IDS=42
+GATEWAY_CODEX_VIDEO_RELAY_CONFIG=/run/secrets/relay.json
+```
+
+业务后端对单个私有 MP4 签发短时 HTTPS GET URL，放入下方示例的 `video_url`。优先签发函数同地域的内网地址。签名需允许 Range、If-Match 和整片 GET，预留排队与重试时间。不能把已签名的公网域名直接改成内网域名。勿把签名链接放在提示词、工单、访问日志或 Git 仓库中。
+
+1. 函数分段检查大小、ETag 和视频轨。Sub2API 使用选中账号申请 `file_id` 和一次上传所需的签名地址。
+2. 函数按 ETag 读取整片，边读边向签名目标 PUT，每块 256 KiB。Sub2API 仅发送加密的控制消息，函数不接收账号登录凭证或桶密钥。上传失败时不回退到本机下载。
+3. Sub2API 验证回执后再确认上传，复用同一账号完成视频读取和问答。模型按需查看画面，网关仍有工具返回帧、推理和文本流量。理解接口返回文字、工具记录及用量，不生成新视频。
+
+普通 URL 的主机列表与中转名单独立。启用中转后，标准 TOS 桶域名必须匹配中转名单并带签名，普通下载的通配符或重定向不能绕过。内网 TOS 域名始终禁止从 Sub2API 直接下载。中转需要明确配置分组，否则启动失败。预检或签名错误检查 `invalid_video_source`、`invalid_video_url`，超限返回 413，通信异常可用下方部署说明中的命令排查。若需停用全部 URL 功能，设置 `GATEWAY_CODEX_VIDEO_URL_ENABLED=false` 并重启，原上传接口不受影响。
+
+## 可选的普通公网直链
 
 先确认测试分组原有的文件上传和视频读取正常。OAuth 账号需要支持视频工具并关闭自动透传。API Key 账号需要单独启用视频读取桥接，上游需要支持 Files、Responses 和服务端 video_read。URL 功能默认关闭，已有账号开关不受影响。
 
@@ -60,8 +84,8 @@ JSON
 在仓库根目录执行。路由测试使用模拟下载源和上游，不需要生产凭证。
 
 ```bash
-(cd backend && go test -race -count=1 -tags=unit ./internal/pkg/openaivideo)
-(cd backend && go test -count=1 -tags=unit -run 'VideoRead|VideoURL|TestCustomImage' ./internal/config ./internal/service ./internal/server/routes)
+(cd backend && go test -race -count=1 -tags=unit ./internal/pkg/openaivideo ./internal/pkg/videorelay)
+(cd backend && go test -count=1 -tags=unit -run 'VideoRead|VideoURL|VideoRelay|TestCustomImage' ./internal/config ./internal/service ./internal/server/routes ./internal/handler)
 ```
 
 保持 main 跟踪官方，自己的改动合入 custom。正式发布前在临时分支合入核对过的官方正式版标签，保留合并提交。核对数据库迁移和自定义功能后，再合入 custom。仅推送 custom 不会发布镜像。手动给已推送且验证过的提交打独立构建标签。

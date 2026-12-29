@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/videorelay"
 )
 
 // One Downloader per gateway. The byte reservation outlives the GET and
@@ -19,6 +21,7 @@ type Downloader struct {
 	groups     []int64
 	dir        string
 	httpClient *http.Client
+	relay      *videorelay.Client
 	mu         sync.Mutex
 	total      downloadUsage
 	users      map[int64]downloadUsage
@@ -38,6 +41,9 @@ func NewDownloader(hosts []string, groups []int64, dir string) *Downloader {
 	d.httpClient = d.client()
 	return d
 }
+
+// SetRelay is only called during handler construction.
+func (d *Downloader) SetRelay(client *videorelay.Client) { d.relay = client }
 
 func (d *Downloader) reserve(uid int64) *DownloadError {
 	d.mu.Lock()
@@ -75,11 +81,33 @@ func (d *Downloader) release(uid int64, active int, size int64) {
 // Download fetches once before account selection. Its caller must defer the
 // returned release until the last upstream request has completed.
 func (d *Downloader) Download(ctx context.Context, uid int64, input *URLInput) (Source, func(), *DownloadError) {
-	if d == nil || input == nil || !d.allowedURL(input.target) {
+	if d == nil || input == nil || (!d.allowedURL(input.target) && !d.relay.Allows(input.target)) {
 		return Source{}, nil, invalidURL
 	}
 	if failure := d.reserve(uid); failure != nil {
 		return Source{}, nil, failure
+	}
+	// Reserve the usual concurrency slot, but never stage an internal object.
+	// Any relay failure, including a missing signature, must fail closed.
+	if d.relay.Allows(input.target) {
+		release := sync.OnceFunc(func() { d.release(uid, 1, DefaultMaxFileBytes) })
+		if len(d.groups) == 0 {
+			release()
+			return Source{}, nil, invalidURL
+		}
+		object, err := d.relay.Inspect(ctx, input.target)
+		if err != nil {
+			release()
+			switch {
+			case errors.Is(err, videorelay.ErrSource):
+				return Source{}, nil, &DownloadError{400, "invalid_video_source", "Signed TOS object is not an accessible MP4"}
+			case errors.Is(err, videorelay.ErrLarge):
+				return Source{}, nil, &DownloadError{413, "file_too_large", "Video exceeds the 256 MiB relay limit"}
+			default:
+				return Source{}, nil, &DownloadError{502, "video_relay_unavailable", "Video relay preflight failed"}
+			}
+		}
+		return Source{relay: object, Size: object.Size()}, release, nil
 	}
 	file, err := os.CreateTemp(d.dir, "sub2-video-*.mp4")
 	if err != nil {

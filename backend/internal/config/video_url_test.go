@@ -35,3 +35,27 @@ func TestVideoURLConfiguration(t *testing.T) {
 	_, err = Load()
 	require.Error(t, err)
 }
+
+func TestVideoRelayConfiguration(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "gateway.yaml")
+	secret := filepath.Join(dir, "relay.json")
+	t.Setenv("CONFIG_FILE", path)
+	require.NoError(t, os.WriteFile(path, []byte("gateway: {}\n"), 0600))
+	t.Setenv("GATEWAY_CODEX_VIDEO_URL_ENABLED", "true")
+	t.Setenv("GATEWAY_CODEX_VIDEO_RELAY_CONFIG", secret)
+	_, err := Load()
+	require.ErrorContains(t, err, "codex_video_url_group_ids")
+	t.Setenv("GATEWAY_CODEX_VIDEO_URL_GROUP_IDS", "42")
+	_, err = Load()
+	require.ErrorContains(t, err, "invalid video relay configuration")
+	data := []byte(`{"endpoint":"https://relay.example.org/upload","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","hosts":["demo.tos-cn-beijing.ivolces.com"]}`)
+	require.NoError(t, os.WriteFile(secret, data, 0600))
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.NotNil(t, cfg.Gateway.VideoRelay)
+	cfg.Gateway.CodexVideoURLEnabled = false
+	require.NoError(t, cfg.Validate())
+	require.Nil(t, cfg.Gateway.VideoRelay)
+}

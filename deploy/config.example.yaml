@@ -364,11 +364,13 @@ gateway:
   codex_video_read_bridge_enabled: false
 
   # custom 扩展：/v1/responses 视频直链。需要同时允许原有 video_read 桥接。
-  # 默认关闭；精确匹配 HTTPS 域名（含重定向目标），空列表拒绝全部，["*"] 允许任意公网域名。
+  # 普通下载精确匹配 HTTPS 域名（含重定向目标），空列表拒绝普通下载。
   codex_video_url_enabled: false
   codex_video_url_allowed_hosts: []   # 例如 ["media.example.com", "cdn.example.com"]
   codex_video_url_group_ids: []       # 留空不额外限制分组，建议先填测试分组 ID
   codex_video_url_temp_dir: ""        # 已存在且可写的磁盘目录，默认系统临时目录
+  # 可选的 TOS 整片中转使用独立私有配置。启用时必须设置 URL 开关和分组 ID。
+  codex_video_relay_config: ""       # 如 /run/secrets/relay.json，详见 docs/custom-video-url.md
   # Optional: template file used to build the final top-level Codex `instructions`.
   # 可选：用于构建最终 Codex 顶层 `instructions` 的模板文件路径。
   #

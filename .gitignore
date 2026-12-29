@@ -167,3 +167,10 @@ issues/
 .vite/
 # 本地闭源插件开发目录及构建产物不进入 Sub2API 仓库
 /plugins/
+
+# Private function bundle and local runtime
+/deploy/vefaas/*.zip
+/deploy/vefaas/relay.json
+/deploy/vefaas/runtime.json
+/deploy/vefaas/package/
+/deploy/vefaas/__pycache__/

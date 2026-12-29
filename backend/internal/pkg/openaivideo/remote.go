@@ -209,7 +209,12 @@ func (r Remote) Upload(ctx context.Context, data Source, model string) (string, 
 	if err != nil {
 		return "", err
 	}
-	if err = putBlob(ctx, r.Do, uploadURL, createResp.UploadHeaders, data); err != nil {
+	if data.IsRelayed() {
+		err = data.relay.Upload(ctx, uploadURL, createResp.UploadHeaders)
+	} else {
+		err = putBlob(ctx, r.Do, uploadURL, createResp.UploadHeaders, data)
+	}
+	if err != nil {
 		return "", err
 	}
 

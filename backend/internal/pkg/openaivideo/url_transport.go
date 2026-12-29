@@ -47,6 +47,11 @@ func (d *Downloader) allowedURL(u *url.URL) bool {
 		return false
 	}
 	host := strings.ToLower(u.Hostname())
+	// Internal TOS never uses the public downloader. Once the relay is
+	// configured, public TOS must also pass the relay policy on every hop.
+	if isTOS(u) && (d.relay != nil || strings.HasSuffix(host, ".ivolces.com")) {
+		return false
+	}
 	if host == "" || strings.HasSuffix(host, ".") || strings.ContainsAny(host, "%\\") || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
 		return false
 	}

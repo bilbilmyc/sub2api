@@ -408,6 +408,7 @@ func NewOpenAIGatewayHandler(
 		searchLimiter = newAlphaSearchLimiter(cfg.Gateway.AlphaSearch)
 		if g := cfg.Gateway; g.CodexVideoURLEnabled {
 			downloader = openaivideo.NewDownloader(g.CodexVideoURLAllowedHosts, g.CodexVideoURLGroupIDs, g.CodexVideoURLTempDir)
+			downloader.SetRelay(g.VideoRelay)
 		}
 		pingInterval = time.Duration(cfg.Concurrency.PingInterval) * time.Second
 		if cfg.Gateway.MaxAccountSwitches > 0 {
@@ -746,7 +747,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	if h.rejectIfCyberSessionBlocked(c, apiKey, sessionHashBody, reqModel, cyberBlockFormatResponses) {
 		return
 	}
-	// Download only after admission, and outside the account selection/retry loop.
+	// Resolve the source once, after admission and before account selection.
+	relayVideo := false
 	if videoURL != nil {
 		if !videoRead {
 			h.errorResponse(c, http.StatusForbidden, "video_url_disabled", "Video bridge is not enabled for this group")
@@ -758,6 +760,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			return
 		}
 		defer cleanup()
+		relayVideo = source.IsRelayed()
 		c.Request = c.Request.WithContext(openaivideo.WithSource(c.Request.Context(), videoURL.ID, "video.mp4", source))
 	}
 	c.Request = c.Request.WithContext(service.WithOpenAIGuardianParentAffinity(
@@ -956,7 +959,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			zap.Float64("load_skew", scheduleDecision.LoadSkew),
 		)
 		account := selection.Account
-		if videoRead && (!h.gatewayService.IsCodexVideoReadBridgeEnabled(selectionCtx, account, apiKey) || h.gatewayService.IsOpenAIOAuthRoutedToPlugin(account)) {
+		if videoRead && ((relayVideo && account.Type != service.AccountTypeOAuth) || !h.gatewayService.IsCodexVideoReadBridgeEnabled(selectionCtx, account, apiKey) || h.gatewayService.IsOpenAIOAuthRoutedToPlugin(account)) {
 			failedAccountIDs[account.ID] = struct{}{}
 			if selection.ReleaseFunc != nil {
 				selection.ReleaseFunc()

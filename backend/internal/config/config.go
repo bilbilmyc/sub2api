@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/sysutil"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/videorelay"
 	"github.com/spf13/viper"
 	"golang.org/x/net/http/httpguts"
 )
@@ -1141,11 +1142,13 @@ type GatewayConfig struct {
 	// 默认关闭（需显式开启）；对直连 OpenAI OAuth 生效，OpenAI API Key 账号需在账号级显式开启 `extra.codex_video_read_bridge=true`。
 	// 暂存文件仅驻留当前实例内存（不落盘、不写入 Redis），多副本部署需在网关/负载均衡层按 Authorization 头保持副本亲和。
 	CodexVideoReadBridgeEnabled bool `mapstructure:"codex_video_read_bridge_enabled"`
-	// 公网视频下载需单独启用，未配置域名时拒绝所有 URL。
-	CodexVideoURLEnabled      bool     `mapstructure:"codex_video_url_enabled"`
-	CodexVideoURLAllowedHosts []string `mapstructure:"codex_video_url_allowed_hosts"`
-	CodexVideoURLGroupIDs     []int64  `mapstructure:"codex_video_url_group_ids"`
-	CodexVideoURLTempDir      string   `mapstructure:"codex_video_url_temp_dir"`
+	// 视频 URL 需单独启用，公网下载与 TOS 中转使用各自的域名白名单。
+	CodexVideoURLEnabled      bool               `mapstructure:"codex_video_url_enabled"`
+	CodexVideoURLAllowedHosts []string           `mapstructure:"codex_video_url_allowed_hosts"`
+	CodexVideoURLGroupIDs     []int64            `mapstructure:"codex_video_url_group_ids"`
+	CodexVideoURLTempDir      string             `mapstructure:"codex_video_url_temp_dir"`
+	CodexVideoRelayConfig     string             `mapstructure:"codex_video_relay_config"`
+	VideoRelay                *videorelay.Client `mapstructure:"-" json:"-" yaml:"-"`
 	// ForcedCodexInstructionsTemplateFile: 服务端强制附加到 Codex 顶层 instructions 的模板文件路径。
 	// 模板渲染后会直接覆盖最终 instructions；若需要保留客户端 system 转换结果，请在模板中显式引用 {{ .ExistingInstructions }}。
 	ForcedCodexInstructionsTemplateFile string `mapstructure:"forced_codex_instructions_template_file"`
@@ -2644,6 +2647,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.codex_video_url_allowed_hosts", []string{})
 	viper.SetDefault("gateway.codex_video_url_group_ids", []int64{})
 	viper.SetDefault("gateway.codex_video_url_temp_dir", "")
+	viper.SetDefault("gateway.codex_video_relay_config", "")
 	viper.SetDefault("gateway.openai_passthrough_allow_timeout_headers", false)
 	viper.SetDefault("gateway.openai_compact_model", "gpt-5.5")
 	viper.SetDefault("gateway.live.max_session_duration_seconds", 3600)
@@ -2930,6 +2934,17 @@ func setEnvReachableDefaults() {
 }
 
 func (c *Config) Validate() error {
+	c.Gateway.VideoRelay = nil
+	if path := strings.TrimSpace(c.Gateway.CodexVideoRelayConfig); path != "" && c.Gateway.CodexVideoURLEnabled {
+		if len(c.Gateway.CodexVideoURLGroupIDs) == 0 {
+			return fmt.Errorf("gateway.codex_video_url_group_ids must explicitly allow video relay groups")
+		}
+		client, err := videorelay.Load(path)
+		if err != nil {
+			return err
+		}
+		c.Gateway.VideoRelay = client
+	}
 	if c.Gateway.MinOutputTokens < 16 {
 		return fmt.Errorf("gateway.min_output_tokens must be at least 16")
 	}
