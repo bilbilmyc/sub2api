@@ -100,6 +100,7 @@ func (h *OpenAIGatewayHandler) prepareResponsesVideoRead(
 	legacyCompact bool,
 	nativeV2 bool,
 	requestPlatform string,
+	videoURL *openaivideo.URLInput,
 ) (videoRead bool, release func(), handled bool) {
 	if h == nil || h.gatewayService == nil || !openaivideo.MayContainVideoReference(body) {
 		return false, nil, false
@@ -109,6 +110,10 @@ func (h *OpenAIGatewayHandler) prepareResponsesVideoRead(
 		return false, nil, false
 	}
 	if !h.gatewayService.IsCodexVideoReadBridgeEnabledForAPIKey(c.Request.Context(), apiKey) {
+		if videoURL != nil {
+			h.errorResponse(c, http.StatusForbidden, "video_url_disabled", "Video bridge is not enabled for this group")
+			return true, nil, true
+		}
 		return false, nil, false
 	}
 	if legacyCompact || nativeV2 {
@@ -123,32 +128,34 @@ func (h *OpenAIGatewayHandler) prepareResponsesVideoRead(
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", refErr.Error())
 		return true, nil, true
 	}
-	owner, ownerOK := videoCallerOwner(subject, apiKey)
-	store := h.gatewayService.VideoStore()
-	videoBytes, videoFilename, releaseFileLease, found := store.AcquireWithFilename(owner, ownerOK, fileID)
-	if !found {
-		h.errorResponse(c, http.StatusNotFound, "invalid_request_error", "Video file not found")
-		return true, nil, true
-	}
 	if requestPlatform != service.PlatformOpenAI {
-		if releaseFileLease != nil {
-			releaseFileLease()
-		}
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "video_read requires an OpenAI OAuth or video_read-enabled API key model")
 		return true, nil, true
 	}
-	releaseAll := sync.OnceFunc(func() {
-		if releaseFileLease != nil {
-			releaseFileLease()
+	ctx := c.Request.Context()
+	if videoURL != nil {
+		if fileID != videoURL.ID {
+			h.errorResponse(c, http.StatusBadRequest, "invalid_video_url", "Invalid video reference")
+			return true, nil, true
 		}
-	})
-	ctx := openaivideo.WithFileWithName(c.Request.Context(), fileID, videoFilename, videoBytes)
+	} else {
+		owner, ownerOK := videoCallerOwner(subject, apiKey)
+		videoBytes, videoFilename, releaseFileLease, found := h.gatewayService.VideoStore().AcquireWithFilename(owner, ownerOK, fileID)
+		if !found {
+			h.errorResponse(c, http.StatusNotFound, "invalid_request_error", "Video file not found")
+			return true, nil, true
+		}
+		if releaseFileLease != nil {
+			release = sync.OnceFunc(releaseFileLease)
+		}
+		ctx = openaivideo.WithFileWithName(ctx, fileID, videoFilename, videoBytes)
+	}
 	ctx = openaivideo.WithClientModel(ctx, clientRequestedModel(c, reqModel))
 	if h.securityAuditCoordinator != nil || h.contentModerationService != nil {
 		ctx = openaivideo.WithFrameModerator(ctx, h.buildVideoFrameModerator(c, reqLog, apiKey, subject, reqModel))
 	}
 	c.Request = c.Request.WithContext(ctx)
-	return true, releaseAll, false
+	return true, release, false
 }
 
 func (h *OpenAIGatewayHandler) buildVideoFrameModerator(

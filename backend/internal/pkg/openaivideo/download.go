@@ -1,0 +1,164 @@
+package openaivideo
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+)
+
+// One Downloader per gateway. The byte reservation outlives the GET and
+// covers all attempts on a request, including waiting for an upstream slot.
+type Downloader struct {
+	hosts      []string
+	groups     []int64
+	dir        string
+	httpClient *http.Client
+	mu         sync.Mutex
+	total      downloadUsage
+	users      map[int64]downloadUsage
+}
+type downloadUsage struct {
+	active int
+	bytes  int64
+}
+
+func NewDownloader(hosts []string, groups []int64, dir string) *Downloader {
+	d := &Downloader{dir: dir, groups: groups, users: make(map[int64]downloadUsage)}
+	for _, host := range hosts {
+		if host = strings.ToLower(strings.TrimSpace(host)); host != "" {
+			d.hosts = append(d.hosts, host)
+		}
+	}
+	d.httpClient = d.client()
+	return d
+}
+
+func (d *Downloader) reserve(uid int64) *DownloadError {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	u := d.users[uid]
+	if uid <= 0 || u.active >= 2 || u.bytes+DefaultMaxFileBytes > 64<<20 {
+		return userQuota
+	}
+	if d.total.active >= 8 || d.total.bytes+DefaultMaxFileBytes > 256<<20 {
+		return globalQuota
+	}
+	d.total.active++
+	d.total.bytes += DefaultMaxFileBytes
+	u.active++
+	u.bytes += DefaultMaxFileBytes
+	d.users[uid] = u
+	return nil
+}
+
+func (d *Downloader) release(uid int64, active int, size int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.total.active -= active
+	d.total.bytes -= size
+	u := d.users[uid]
+	u.active -= active
+	u.bytes -= size
+	if u.bytes == 0 {
+		delete(d.users, uid)
+	} else {
+		d.users[uid] = u
+	}
+}
+
+// Download fetches once before account selection. Its caller must defer the
+// returned release until the last upstream request has completed.
+func (d *Downloader) Download(ctx context.Context, uid int64, input *URLInput) (Source, func(), *DownloadError) {
+	if d == nil || input == nil || !d.allowedURL(input.target) {
+		return Source{}, nil, invalidURL
+	}
+	if failure := d.reserve(uid); failure != nil {
+		return Source{}, nil, failure
+	}
+	file, err := os.CreateTemp(d.dir, "sub2-video-*.mp4")
+	if err != nil {
+		d.release(uid, 1, DefaultMaxFileBytes)
+		return Source{}, nil, storageError
+	}
+	// Unlink the private file immediately on Unix. An open descriptor suffices
+	// for all readers and even an abrupt process exit reclaims the storage.
+	unlinked := os.Remove(file.Name()) == nil
+	closeFile := func() {
+		_ = file.Close()
+		if !unlinked {
+			_ = os.Remove(file.Name())
+		}
+	}
+	source, failure := d.fetch(ctx, input, file)
+	if failure != nil {
+		closeFile()
+		d.release(uid, 1, DefaultMaxFileBytes)
+		return Source{}, nil, failure
+	}
+	// Charge at least 1 MiB so very small files cannot exhaust descriptors.
+	held := max(source.Size, 1<<20)
+	d.release(uid, 1, DefaultMaxFileBytes-held)
+	return source, sync.OnceFunc(func() { closeFile(); d.release(uid, 0, held) }), nil
+}
+
+func fetchFailure(ctx context.Context, err error) *DownloadError {
+	if errors.Is(err, errBlockedAddress) {
+		return invalidURL
+	}
+	var timeout net.Error
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout() {
+		return downloadTimeout
+	}
+	var disk *os.PathError
+	if errors.As(err, &disk) {
+		return storageError
+	}
+	return downloadFailed
+}
+
+func (d *Downloader) fetch(ctx context.Context, input *URLInput, file *os.File) (Source, *DownloadError) {
+	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, input.target.String(), nil)
+	if err != nil {
+		return Source{}, invalidURL
+	}
+	req.Header.Set("Accept-Encoding", "identity")
+	resp, err := d.httpClient.Do(req)
+	if err != nil {
+		return Source{}, fetchFailure(ctx, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return Source{}, downloadFailed
+	}
+	if resp.ContentLength > DefaultMaxFileBytes {
+		return Source{}, tooLarge
+	}
+	n, err := io.Copy(file, io.LimitReader(resp.Body, DefaultMaxFileBytes))
+	if err != nil {
+		return Source{}, fetchFailure(ctx, err)
+	}
+	if n == DefaultMaxFileBytes {
+		var extra [1]byte
+		if more, readErr := io.ReadFull(resp.Body, extra[:]); more != 0 {
+			return Source{}, tooLarge
+		} else if readErr != io.EOF {
+			return Source{}, fetchFailure(ctx, readErr)
+		}
+	}
+	if ctx.Err() != nil {
+		return Source{}, fetchFailure(ctx, ctx.Err())
+	}
+	source := Source{reader: file, Size: n}
+	if err := source.validateMP4(); err != nil {
+		return Source{}, invalidMP4
+	}
+	return source, nil
+}

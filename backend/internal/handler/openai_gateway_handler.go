@@ -39,6 +39,7 @@ import (
 
 // OpenAIGatewayHandler handles OpenAI API gateway requests
 type OpenAIGatewayHandler struct {
+	videoDownloader            *openaivideo.Downloader
 	compositeResolver          *service.CompositeRouteResolver
 	gatewayService             *service.OpenAIGatewayService
 	billingCacheService        *service.BillingCacheService
@@ -402,14 +403,19 @@ func NewOpenAIGatewayHandler(
 	pingInterval := defaultPingInterval
 	maxAccountSwitches := 3
 	var searchLimiter *alphaSearchLimiter
+	var downloader *openaivideo.Downloader
 	if cfg != nil {
 		searchLimiter = newAlphaSearchLimiter(cfg.Gateway.AlphaSearch)
+		if g := cfg.Gateway; g.CodexVideoURLEnabled {
+			downloader = openaivideo.NewDownloader(g.CodexVideoURLAllowedHosts, g.CodexVideoURLGroupIDs, g.CodexVideoURLTempDir)
+		}
 		pingInterval = time.Duration(cfg.Concurrency.PingInterval) * time.Second
 		if cfg.Gateway.MaxAccountSwitches > 0 {
 			maxAccountSwitches = cfg.Gateway.MaxAccountSwitches
 		}
 	}
 	return &OpenAIGatewayHandler{
+		videoDownloader:          downloader,
 		gatewayService:           gatewayService,
 		billingCacheService:      billingCacheService,
 		apiKeyService:            apiKeyService,
@@ -484,6 +490,16 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	}
 
 	setOpsRequestContext(c, "", false)
+	// Strip signed video URLs before audit, session hashes or upstream routing.
+	body, videoURL, urlFailure := h.videoDownloader.Prepare(body, apiKey.GroupID)
+	if urlFailure != nil {
+		h.errorResponse(c, urlFailure.Status, urlFailure.Code, urlFailure.Message)
+		return
+	}
+	if videoURL != nil {
+		requestmodel.ResetRequestBody(c.Request, body)
+		c.Request.GetBody = nil
+	}
 	sessionHashBody := body
 	body, ok = h.normalizeOpenAIResponsesCompactRequest(c, reqLog, body)
 	if !ok {
@@ -666,7 +682,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 	requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
 
-	videoRead, videoRelease, videoHandled := h.prepareResponsesVideoRead(c, reqLog, apiKey, subject, body, reqModel, legacyCompact, nativeV2, requestPlatform)
+	videoRead, videoRelease, videoHandled := h.prepareResponsesVideoRead(c, reqLog, apiKey, subject, body, reqModel, legacyCompact, nativeV2, requestPlatform, videoURL)
 	if videoRelease != nil {
 		defer videoRelease()
 	}
@@ -729,6 +745,20 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	sessionHash := h.gatewayService.GenerateSessionHash(c, sessionHashBody)
 	if h.rejectIfCyberSessionBlocked(c, apiKey, sessionHashBody, reqModel, cyberBlockFormatResponses) {
 		return
+	}
+	// Download only after admission, and outside the account selection/retry loop.
+	if videoURL != nil {
+		if !videoRead {
+			h.errorResponse(c, http.StatusForbidden, "video_url_disabled", "Video bridge is not enabled for this group")
+			return
+		}
+		source, cleanup, failure := h.videoDownloader.Download(c.Request.Context(), subject.UserID, videoURL)
+		if failure != nil {
+			h.errorResponse(c, failure.Status, failure.Code, failure.Message)
+			return
+		}
+		defer cleanup()
+		c.Request = c.Request.WithContext(openaivideo.WithSource(c.Request.Context(), videoURL.ID, "video.mp4", source))
 	}
 	c.Request = c.Request.WithContext(service.WithOpenAIGuardianParentAffinity(
 		c.Request.Context(), c, sessionHashBody, reqModel,

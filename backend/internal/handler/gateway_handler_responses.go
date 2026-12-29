@@ -63,6 +63,11 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 
 	setOpsRequestContext(c, "", false)
 
+	// URL video input must never fall through to another platform.
+	if _, _, failure := (*openaivideo.Downloader)(nil).Prepare(body, nil); failure != nil {
+		h.responsesErrorResponse(c, failure.Status, failure.Code, failure.Message)
+		return
+	}
 	// Validate JSON
 	if !gjson.ValidBytes(body) {
 		logRequestBodyParseFailure(reqLog, body, nil)

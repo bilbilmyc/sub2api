@@ -655,6 +655,7 @@ func (u *videoRouteUpstream) defaultVideoOrResponsesReply(accountID int64, req *
 }
 
 type videoRouteHarness struct {
+	handler        *handler.OpenAIGatewayHandler
 	router         *gin.Engine
 	upstream       *videoRouteUpstream
 	apiKeyRepo     *videoRouteAPIKeyRepo
@@ -666,6 +667,7 @@ type videoRouteHarness struct {
 }
 
 type videoRouteOptions struct {
+	urlHosts      []string
 	moderationSvc *service.ContentModerationService
 	channelSvc    *service.ChannelService
 }
@@ -731,6 +733,10 @@ func newVideoRouteHarness(t *testing.T, bridgeEnabled bool, groupPlatform string
 	var opt videoRouteOptions
 	if len(opts) > 0 {
 		opt = opts[0]
+		cfg.Gateway.CodexVideoURLEnabled = len(opt.urlHosts) > 0
+		cfg.Gateway.CodexVideoURLAllowedHosts = opt.urlHosts
+		cfg.Gateway.CodexVideoURLGroupIDs = []int64{7100}
+		cfg.Gateway.CodexVideoURLTempDir = t.TempDir()
 	}
 	pricingResolver := service.NewModelPricingResolver(opt.channelSvc, billingService)
 	billingRaw := &videoRouteBillingCache{}
@@ -781,6 +787,7 @@ func newVideoRouteHarness(t *testing.T, bridgeEnabled bool, groupPlatform string
 	)
 
 	return &videoRouteHarness{
+		handler:        handlers.OpenAIGateway,
 		router:         router,
 		upstream:       upstream,
 		apiKeyRepo:     apiKeyRepo,

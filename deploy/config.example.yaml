@@ -362,6 +362,13 @@ gateway:
   # 或账号 extra.codex_video_read_bridge 按「账号 -> 渠道 -> 全局」优先级覆写。
   # 暂存 MP4 仅驻留单实例进程内存（不落盘、不写 Redis），多副本部署需在负载均衡层按 Authorization 保持会话亲和。
   codex_video_read_bridge_enabled: false
+
+  # custom 扩展：/v1/responses 视频直链。需要同时允许原有 video_read 桥接。
+  # 默认关闭；精确匹配 HTTPS 域名（含重定向目标），空列表拒绝全部，["*"] 允许任意公网域名。
+  codex_video_url_enabled: false
+  codex_video_url_allowed_hosts: []   # 例如 ["media.example.com", "cdn.example.com"]
+  codex_video_url_group_ids: []       # 留空不额外限制分组，建议先填测试分组 ID
+  codex_video_url_temp_dir: ""        # 已存在且可写的磁盘目录，默认系统临时目录
   # Optional: template file used to build the final top-level Codex `instructions`.
   # 可选：用于构建最终 Codex 顶层 `instructions` 的模板文件路径。
   #

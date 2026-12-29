@@ -1141,6 +1141,11 @@ type GatewayConfig struct {
 	// 默认关闭（需显式开启）；对直连 OpenAI OAuth 生效，OpenAI API Key 账号需在账号级显式开启 `extra.codex_video_read_bridge=true`。
 	// 暂存文件仅驻留当前实例内存（不落盘、不写入 Redis），多副本部署需在网关/负载均衡层按 Authorization 头保持副本亲和。
 	CodexVideoReadBridgeEnabled bool `mapstructure:"codex_video_read_bridge_enabled"`
+	// 公网视频下载需单独启用，未配置域名时拒绝所有 URL。
+	CodexVideoURLEnabled      bool     `mapstructure:"codex_video_url_enabled"`
+	CodexVideoURLAllowedHosts []string `mapstructure:"codex_video_url_allowed_hosts"`
+	CodexVideoURLGroupIDs     []int64  `mapstructure:"codex_video_url_group_ids"`
+	CodexVideoURLTempDir      string   `mapstructure:"codex_video_url_temp_dir"`
 	// ForcedCodexInstructionsTemplateFile: 服务端强制附加到 Codex 顶层 instructions 的模板文件路径。
 	// 模板渲染后会直接覆盖最终 instructions；若需要保留客户端 system 转换结果，请在模板中显式引用 {{ .ExistingInstructions }}。
 	ForcedCodexInstructionsTemplateFile string `mapstructure:"forced_codex_instructions_template_file"`
@@ -1997,6 +2002,21 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 		viper.Set("gateway.upstream_gzip_request_hosts", hosts)
 	}
 
+	if raw, ok := os.LookupEnv("GATEWAY_CODEX_VIDEO_URL_ALLOWED_HOSTS"); ok {
+		viper.Set("gateway.codex_video_url_allowed_hosts", normalizeStringSlice(strings.Split(raw, ",")))
+	}
+	if raw, ok := os.LookupEnv("GATEWAY_CODEX_VIDEO_URL_GROUP_IDS"); ok {
+		var ids []int64
+		for _, value := range strings.Split(raw, ",") {
+			id, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+			if err != nil || id <= 0 {
+				return nil, fmt.Errorf("GATEWAY_CODEX_VIDEO_URL_GROUP_IDS must contain positive group IDs")
+			}
+			ids = append(ids, id)
+		}
+		viper.Set("gateway.codex_video_url_group_ids", ids)
+	}
+
 	// 默认值
 	setDefaults()
 
@@ -2620,6 +2640,10 @@ func setDefaults() {
 	viper.SetDefault("gateway.disable_codex_originator_normalization", false)
 	viper.SetDefault("gateway.codex_image_generation_bridge_enabled", false)
 	viper.SetDefault("gateway.codex_video_read_bridge_enabled", false)
+	viper.SetDefault("gateway.codex_video_url_enabled", false)
+	viper.SetDefault("gateway.codex_video_url_allowed_hosts", []string{})
+	viper.SetDefault("gateway.codex_video_url_group_ids", []int64{})
+	viper.SetDefault("gateway.codex_video_url_temp_dir", "")
 	viper.SetDefault("gateway.openai_passthrough_allow_timeout_headers", false)
 	viper.SetDefault("gateway.openai_compact_model", "gpt-5.5")
 	viper.SetDefault("gateway.live.max_session_duration_seconds", 3600)
