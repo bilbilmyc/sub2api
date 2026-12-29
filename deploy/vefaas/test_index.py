@@ -41,6 +41,77 @@ def response(status, headers, data=b""):
 
 
 class RelayTest(unittest.TestCase):
+    @patch("tos.TosClientV2.list_buckets")
+    def test_owned_buckets(self, listing):
+        context = Mock(
+            access_key_id="example", secret_access_key="unused", session_token="temp"
+        )
+        owner = "12345678"
+        rule = {"group_id": 7, "owner_id": owner}
+        hosts = {HOST}
+        job = {
+            "op": "inspect",
+            "iam_group_id": 7,
+            "source": "https://new-bucket.tos-cn-beijing.volces.com/movie.mp4",
+        }
+        listing.return_value.owner.id = owner
+        listing.return_value.buckets = []
+        # The next request picks up a newly created bucket without deployment.
+        with self.assertRaises(worker.Rejected):
+            worker.iam_source(job, hosts, [rule], context)
+        item = Mock(
+            location="cn-beijing",
+            intranet_endpoint="tos-cn-beijing.ivolces.com",
+            extranet_endpoint="tos-cn-beijing.volces.com",
+        )
+        item.name = "new-bucket"
+        listing.return_value.buckets = [item]
+        with patch("index.inspect_mp4", return_value={"status": "ok"}) as inspect:
+            result = worker.execute(job, hosts, "", [rule], context)
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(
+                inspect.call_args.args[0], "new-bucket.tos-cn-beijing.ivolces.com"
+            )
+        self.assertEqual(hosts, {HOST})
+        with self.assertRaises(worker.Rejected):
+            worker.endpoint(job["source"] + "?X-Tos-Signature=test", hosts)
+        for invalid in [
+            {**rule, "owner_id": "87654321"},
+            {**rule, "owner_id": "*"},
+            {**rule, "group_id": 8},
+            {**rule, "prefix": "different/"},
+            {**rule, "bucket": "new-bucket"},
+            {**rule, "until": 1},
+        ]:
+            with self.assertRaises(worker.Rejected):
+                worker.iam_source(job, hosts, [invalid], context)
+        foreign = {**job, "source": job["source"].replace("cn-beijing", "cn-guangzhou")}
+        with self.assertRaises(worker.Rejected):
+            worker.iam_source(foreign, hosts, [rule], context)
+        item.location = "cn-guangzhou"
+        item.extranet_endpoint = "untrusted.example.org"
+        with self.assertRaises(worker.Rejected):
+            worker.iam_source(foreign, hosts, [rule], context)
+        item.extranet_endpoint = "tos-cn-guangzhou.volces.com"
+        signed = worker.iam_source(foreign, hosts, [rule], context)
+        self.assertEqual(
+            urlsplit(signed).hostname, "new-bucket.tos-cn-guangzhou.volces.com"
+        )
+        # No stale grants across the inspect/upload boundary or on a failed lookup.
+        listing.return_value.buckets = []
+        upload = {**foreign, "op": "upload"}
+        with patch("index.put_once") as put:
+            self.assertEqual(
+                worker.execute(upload, hosts, "", [rule], context)["status"],
+                "invalid_source",
+            )
+            listing.side_effect = OSError("private details")
+            self.assertEqual(
+                worker.execute(upload, hosts, "", [rule], context)["status"],
+                "role_unavailable",
+            )
+            put.assert_not_called()
+
     def test_iam_read_only(self):
         context = Mock(
             access_key_id="example",

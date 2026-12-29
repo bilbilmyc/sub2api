@@ -111,6 +111,41 @@ def endpoint(raw, hosts=None):
     return u.hostname, u.path + "?" + u.query
 
 
+def owned_host(sts, owner_id, bucket, region):
+    """Use the role's bucket inventory, never an endpoint supplied by a caller."""
+    import tos
+
+    local = "cn-beijing"
+    client = tos.TosClientV2(
+        sts[0],
+        sts[1],
+        f"https://tos-{local}.ivolces.com",
+        local,
+        security_token=sts[2],
+        dns_cache_time=0,
+        connection_time=4,
+        socket_timeout=6,
+        max_retry_count=1,
+        follow_redirect_times=0,
+    )
+    try:
+        listing = client.list_buckets()
+    finally:
+        client.close()
+    require(str(listing.owner.id) == owner_id)
+    for item in listing.buckets:
+        if item.name == bucket and item.location == region:
+            # Pin both the API's endpoint and the syntactically valid hostname.
+            if (
+                region == local
+                and item.intranet_endpoint == f"tos-{region}.ivolces.com"
+            ):
+                return f"{bucket}.{item.intranet_endpoint}"
+            require(item.extranet_endpoint == f"tos-{region}.volces.com")
+            return f"{bucket}.{item.extranet_endpoint}"
+    raise Rejected("invalid_source")
+
+
 def iam_source(job, hosts, rules, context):
     """Resolve a strictly unsigned MP4 with request-scoped veFaaS credentials."""
     gid = job["iam_group_id"]
@@ -121,7 +156,7 @@ def iam_source(job, hosts, rules, context):
     require(isinstance(raw, str) and 0 < len(raw) <= 8192 and raw.isascii())
     require(not re.search(r"[\x00-\x20\x7f?#\\]|%2[fF]|%(?![0-9a-fA-F]{2})", raw))
     u = urlsplit(raw)
-    require(u.scheme == "https" and u.netloc == u.hostname and u.netloc in hosts)
+    require(u.scheme == "https" and u.netloc == u.hostname)
     match = re.fullmatch(
         r"([a-z0-9][a-z0-9-]{1,61}[a-z0-9])\.tos-([a-z0-9-]+)\.i?volces\.com", u.netloc
     )
@@ -132,17 +167,30 @@ def iam_source(job, hosts, rules, context):
     require(not re.search(r"[\x00-\x1f\x7f%?#\\]", key))
     require(all(p not in ("", ".", "..") for p in key.split("/")))
     # The request cannot supply or broaden these deployment-time scopes.
-    require(
-        any(
-            rule.get("group_id") == gid
+    for rule in rules:
+        if (
+            rule.get("group_id") != gid
+            or not key.startswith(rule.get("prefix", ""))
+            or rule.get("object", key) != key
+            or (rule.get("verify_only") and job["op"] == "upload")
+            or ("until" in rule and time.time() >= rule["until"])
+        ):
+            continue
+        owner = rule.get("owner_id")
+        if (
+            "bucket" not in rule
+            and isinstance(owner, str)
+            and re.fullmatch(r"[0-9]{1,32}", owner)
+        ):
+            break
+        if (
+            "owner_id" not in rule
             and rule.get("bucket") == bucket
-            and key.startswith(rule.get("prefix", ""))
-            and rule.get("object", key) == key
-            and (not rule.get("verify_only") or job["op"] in ("inspect", "verify"))
-            and ("until" not in rule or time.time() < rule["until"])
-            for rule in rules
-        )
-    )
+            and u.netloc in hosts
+        ):
+            break
+    else:
+        raise Rejected("invalid_source")
     internal = f"{bucket}.tos-{region}.ivolces.com"
     host = internal if internal in hosts else u.hostname
     sts = [
@@ -155,6 +203,8 @@ def iam_source(job, hosts, rules, context):
         # exact host, enforces ranges/ETag and never follows redirects.
         import tos
 
+        if owner:
+            host = owned_host(sts, owner, bucket, region)
         client = tos.TosClientV2(
             sts[0],
             sts[1],
@@ -169,6 +219,8 @@ def iam_source(job, hosts, rules, context):
             ).signed_url
         finally:
             client.close()
+    except Rejected:
+        raise
     except Exception:  # noqa: BLE001 - redact third-party signing failures
         # Never log SDK errors: the exception may contain the signed URL.
         raise Rejected("role_unavailable") from None
@@ -417,12 +469,15 @@ def execute(job, hosts, probe_host, rules=(), context=None):
     while attempts < 3:
         attempts += 1
         try:
+            source_hosts = hosts
             if "iam_group_id" in job:
                 # Sign separately for each invocation. Never return the URL.
                 job = {
                     **original,
                     "source": iam_source(original, hosts, rules, context),
                 }
+                # Never widen the allowlist for client-signed jobs.
+                source_hosts = {urlsplit(job["source"]).hostname}
             if job["op"] == "health":
                 # TLS + HTTP reachability only. The real upload is the write check.
                 require(
@@ -442,9 +497,9 @@ def execute(job, hosts, probe_host, rules=(), context=None):
                 finally:
                     conn.close()
             elif job["op"] == "inspect":
-                result = inspect_mp4(*endpoint(job["source"], hosts))
+                result = inspect_mp4(*endpoint(job["source"], source_hosts))
             elif job["op"] in ("upload", "verify"):
-                result = put_once(job, hosts, deadline)
+                result = put_once(job, source_hosts, deadline)
             else:
                 raise Rejected("invalid_source")
             return {**result, "attempts": attempts}

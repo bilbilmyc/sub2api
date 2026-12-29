@@ -89,7 +89,30 @@ func TestVideoRelayIAMPolicy(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, c.AllowsIAM(target, 51), suffix)
 	}
-	for _, rule := range []iamRule{{Bucket: "demo"}, {GroupID: 1, Bucket: "unknown"}, {GroupID: 2, Bucket: "demo", Prefix: "movies"}, {GroupID: 3, Bucket: "demo", Prefix: "movies/", Object: "other.mp4"}} {
+	cfg["iam_rules"] = []iamRule{{GroupID: 54, OwnerID: "12345678"}}
+	c, err = load()
+	require.NoError(t, err)
+	fresh, _ := url.Parse("https://new-bucket.tos-cn-guangzhou.volces.com/subdir/test.MP4")
+	require.True(t, c.AllowsIAMUpload(fresh, 54))
+	require.False(t, c.AllowsIAMUpload(fresh, 51))
+	require.False(t, c.Allows(fresh))
+	for _, rawURL := range []string{
+		fresh.String() + "?X-Tos-Signature=stale",
+		"https://demo.tos-cn-beijing.volces.com.other.com/a.mp4",
+		"https://demo.tos-cn-beijing.volces.com:443/a.mp4",
+		"https://demo.tos-cn-beijing.volces.com/%2e%2e/a.mp4",
+		"https://demo.tos-cn-beijing.volces.com/a.txt",
+		"https://demo.tos-cn-beijing.volces.com/a%2fb.mp4",
+	} {
+		target, parseErr := url.Parse(rawURL)
+		require.NoError(t, parseErr)
+		require.False(t, c.AllowsIAMUpload(target, 54), rawURL)
+		require.False(t, c.Allows(target), rawURL)
+	}
+	for _, rule := range []iamRule{
+		{Bucket: "demo"}, {GroupID: 1, Bucket: "unknown"}, {GroupID: 2, Bucket: "demo", Prefix: "movies"}, {GroupID: 3, Bucket: "demo", Prefix: "movies/", Object: "other.mp4"},
+		{GroupID: 54, OwnerID: "*"}, {GroupID: 54, OwnerID: "12345678", Bucket: "demo"}, {GroupID: 54},
+	} {
 		cfg["iam_rules"] = []iamRule{rule}
 		_, err := load()
 		require.ErrorIs(t, err, ErrConfig)

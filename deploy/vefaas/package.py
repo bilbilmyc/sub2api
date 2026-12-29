@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -35,10 +36,29 @@ if cfg.get("iam_key") or cfg.get("iam_rules"):
         if (
             not isinstance(rule, dict)
             or set(rule)
-            - {"group_id", "bucket", "object", "prefix", "verify_only", "until"}
+            - {
+                "group_id",
+                "bucket",
+                "owner_id",
+                "object",
+                "prefix",
+                "verify_only",
+                "until",
+            }
             or type(rule.get("group_id")) is not int
             or rule["group_id"] <= 0
-            or rule.get("bucket") not in {h.split(".")[0] for h in cfg["hosts"]}
+            or ("bucket" in rule) == ("owner_id" in rule)
+            or (
+                "bucket" in rule
+                and rule["bucket"] not in {h.split(".")[0] for h in cfg["hosts"]}
+            )
+            or (
+                "owner_id" in rule
+                and (
+                    not isinstance(rule["owner_id"], str)
+                    or not re.fullmatch(r"[0-9]{1,32}", rule["owner_id"])
+                )
+            )
             or (
                 "prefix" in rule
                 and (not rule["prefix"].endswith("/") or "object" in rule)

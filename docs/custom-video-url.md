@@ -34,7 +34,7 @@ GATEWAY_CODEX_VIDEO_RELAY_CONFIG=/run/secrets/relay.json
 权限默认关闭，需同时满足以下条件。
 
 - 服务器根据认证后的用户 Key 获取分组 ID。该 ID 必须在 `GATEWAY_CODEX_VIDEO_URL_GROUP_IDS` 中，客户端不能自行指定。
-- 应用和函数都要配置独立的 `iam_key`、匹配分组和桶的 `iam_rules`，以及精确主机名。可限制到某个前缀或单个文件。[函数角色、规则与验证命令](../deploy/vefaas/README.md)
+- 应用和函数都要配置独立的 `iam_key`、匹配分组和桶的 `iam_rules`。固定桶使用精确主机名。可选的 `owner_id` 模式由北京函数在线核验桶归属，自动接受本账号新增的桶，需要额外的 `tos:ListBuckets` 权限。可限制到某个前缀或单个文件。[函数角色、规则与验证命令](../deploy/vefaas/README.md)
 - 仅诊断的 `verify_only` 规则不能用于问答。网关拒绝越权的无签名地址时返回 403 和 `video_iam_denied`，不会去选择账号。带查询参数的地址只能走原来的签名分支，失效时不会切换成 IAM。
 
 同组用户共享组内授权范围。隔离多租户时按分组分别指定桶或目录，避免给普通用户所在分组授权整个业务桶。

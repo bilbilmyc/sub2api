@@ -28,11 +28,12 @@ const (
 )
 
 var (
-	ErrConfig   = errors.New("invalid video relay configuration (check private file, HTTPS endpoint, key and TOS hosts)")
-	ErrWorker   = errors.New("video relay unavailable")
-	ErrSource   = errors.New("video source rejected")
-	ErrLarge    = errors.New("video exceeds relay size limit")
-	hostPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\.tos-[a-z0-9-]+\.(?:i?volces)\.com$`)
+	ErrConfig    = errors.New("invalid video relay configuration (check private file, HTTPS endpoint, key and TOS hosts)")
+	ErrWorker    = errors.New("video relay unavailable")
+	ErrSource    = errors.New("video source rejected")
+	ErrLarge     = errors.New("video exceeds relay size limit")
+	hostPattern  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\.tos-[a-z0-9-]+\.(?:i?volces)\.com$`)
+	ownerPattern = regexp.MustCompile(`^[0-9]{1,32}$`)
 )
 
 type Client struct {
@@ -50,7 +51,8 @@ type iamRule struct {
 	VerifyOnly bool   `json:"verify_only,omitempty"`
 	Until      int64  `json:"until,omitempty"`
 	GroupID    int64  `json:"group_id"`
-	Bucket     string `json:"bucket"`
+	Bucket     string `json:"bucket,omitempty"`
+	OwnerID    string `json:"owner_id,omitempty"`
 	Prefix     string `json:"prefix,omitempty"`
 	Object     string `json:"object,omitempty"`
 }
@@ -138,11 +140,13 @@ func Load(path string) (*Client, error) {
 			return nil, ErrConfig
 		}
 		for _, rule := range cfg.IAMRules {
-			known := false
-			for host := range hosts {
-				if bucket, _, _ := strings.Cut(host, "."); bucket == rule.Bucket {
-					known = true
-					break
+			known := rule.Bucket == "" && ownerPattern.MatchString(rule.OwnerID)
+			if rule.OwnerID == "" {
+				for host := range hosts {
+					if bucket, _, _ := strings.Cut(host, "."); bucket == rule.Bucket {
+						known = true
+						break
+					}
 				}
 			}
 			if rule.GroupID <= 0 || rule.Until < 0 || !known || (rule.Prefix != "" && (!strings.HasSuffix(rule.Prefix, "/") || !validKey(strings.TrimSuffix(rule.Prefix, "/")))) ||
@@ -180,7 +184,7 @@ func (c *Client) AllowsIAMUpload(u *url.URL, groupID int64) bool {
 
 func (c *Client) iamAllowed(u *url.URL, groupID int64, upload bool) bool {
 	if c == nil || c.iamCipher == nil || groupID <= 0 || u == nil || u.Scheme != "https" || u.User != nil || u.Fragment != "" || u.Opaque != "" ||
-		u.RawQuery != "" || u.ForceQuery || !c.hosts[u.Host] || !strings.HasPrefix(u.Path, "/") || strings.Contains(strings.ToLower(u.EscapedPath()), "%2f") {
+		u.RawQuery != "" || u.ForceQuery || len(u.String()) > 8192 || !hostPattern.MatchString(u.Host) || !strings.HasPrefix(u.Path, "/") || strings.Contains(strings.ToLower(u.EscapedPath()), "%2f") {
 		return false
 	}
 	key := strings.TrimPrefix(u.Path, "/")
@@ -192,7 +196,10 @@ func (c *Client) iamAllowed(u *url.URL, groupID int64, upload bool) bool {
 		if (upload && rule.VerifyOnly) || (rule.Until != 0 && time.Now().Unix() >= rule.Until) {
 			continue
 		}
-		if rule.GroupID == groupID && rule.Bucket == bucket && strings.HasPrefix(key, rule.Prefix) && (rule.Object == "" || key == rule.Object) {
+		// An owner rule only authorizes submission to the worker. It verifies
+		// ownership and region before signing each read, including upload.
+		scope := rule.OwnerID != "" || (c.hosts[u.Host] && rule.Bucket == bucket)
+		if rule.GroupID == groupID && scope && strings.HasPrefix(key, rule.Prefix) && (rule.Object == "" || key == rule.Object) {
 			return true
 		}
 	}

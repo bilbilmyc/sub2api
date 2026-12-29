@@ -34,7 +34,7 @@ work="$(mktemp -d)"
 
 ## 可选的私有对象读取
 
-按[火山函数角色说明](https://docs.volcengine.com/docs/vefaas/granting-insts-the-permissions-for-accessing-cloud-services-through-iam-roles?lang=zh)创建仅信任函数服务的角色。仅允许 `tos:GetObject`，不需要列桶、写入、删除或修改 ACL。优先按桶名与前缀收窄[对象资源范围](https://docs.volcengine.com/docs/torch-object-storage/configuring-iam-policies?lang=zh)，如 `trn:tos:::example-bucket/clips/*.mp4`。绑定函数后发布。限制可修改该函数、读取代码包和将该角色分派给其他函数的运维人员。
+按[火山函数角色说明](https://docs.volcengine.com/docs/vefaas/granting-insts-the-permissions-for-accessing-cloud-services-through-iam-roles?lang=zh)创建仅信任函数服务的角色。固定桶模式仅需 `tos:GetObject`。无需列举对象、写入、删除或修改 ACL。优先按桶名与前缀收窄[对象资源范围](https://docs.volcengine.com/docs/torch-object-storage/configuring-iam-policies?lang=zh)，如 `trn:tos:::example-bucket/clips/*.mp4`。绑定函数后发布。限制可修改该函数、读取代码包和将该角色分派给其他函数的运维人员。
 
 在私有配置中保留原字段，另外增加以下字段。为 `iam_key` 单独生成 32 字节密码学随机值并使用标准 Base64 编码。原来的中转密钥不能授予 IAM 权限。请勿提交真实配置。
 
@@ -48,9 +48,15 @@ work="$(mktemp -d)"
 }
 ```
 
-分组 ID 仅为示例。空数组拒绝全部无签名请求。每条规则必须有正整数 `group_id` 和确切的 `bucket`。可选 `prefix` 应以斜杠结尾，或指定单个 `object`，均用未编码的对象键，不加前导斜杠。两项都省略会允许该桶全部匹配的 MP4。可选 `until` 为截止时间的 Unix 秒数。仅验证读取时设置 `verify_only: true` 并添加截止时间。任意一条有效规则允许即可，请避免重叠授权。
+分组 ID 仅为示例。空数组拒绝全部无签名请求。每条规则必须有正整数 `group_id`，并在固定桶名 `bucket` 和自有桶账号 `owner_id` 之间二选一。可选 `prefix` 应以斜杠结尾，或指定单个 `object`，均用未编码的对象键，不加前导斜杠。两项都省略会允许范围内全部匹配的 MP4。可选 `until` 为截止时间的 Unix 秒数。仅验证读取时设置 `verify_only: true` 并添加截止时间。任意一条有效规则允许即可，请避免重叠授权。
 
-新增桶、调整权限或轮换密钥时，使用同一份配置重新打包发布函数，并同步到 Sub2API 后重启。还需在应用的 URL 分组名单中配置允许的 ID。跨地域使用对应的公网桶主机，避免加入不可达的内网域名。无签名模式优先选择已列入名单的同桶内网主机，使用事件上下文的临时凭证在函数内签发 5 分钟 GET 链接。用户提供的签名链接按原地址读取，不会改写域名或追加角色权限。
+### 自动识别本账号的桶
+
+例如 `{"group_id": 42, "owner_id": "12345678"}`，替换为专属分组和本账号的数字 ID 字符串。给函数角色增加只读的 [tos:ListBuckets](https://docs.volcengine.com/docs/torch-object-storage/list-buckets?lang=zh)，GetObject 仍需限定到授权的 MP4。不要授予 ListObjects。该模式会覆盖未来新建的桶，仅向可信内部分组开放。
+
+应用端限制分组、标准 TOS HTTPS 主机和 MP4 路径。北京函数在预检和实际读取前分别通过固定的北京内网端点核对账号、桶名、地域及返回的端点。验证失败即拒绝，桶清单不会返回客户端。北京桶优先走内网，其他地域使用对应公网端点，可能产生跨地域流量。新桶在清单中可见且允许角色读取后即可使用无签名 URL，无需为每个桶修改配置。带签名 URL 始终要求 `hosts` 精确匹配，不能使用自有桶规则兜底。
+
+调整固定桶、签名来源、授权范围或轮换密钥时，使用同一份配置重新打包发布函数，并同步到 Sub2API 后重启。还需在应用的 URL 分组名单中配置允许的 ID。跨地域使用对应的公网桶主机，避免加入不可达的内网域名。固定桶无签名模式优先选择已列入名单的同桶内网主机，使用事件上下文的临时凭证在函数内签发 5 分钟 GET 链接。用户提供的签名链接按原地址读取，不会改写域名或追加角色权限。
 
 ## 验证
 
