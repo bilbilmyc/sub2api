@@ -25,12 +25,25 @@ jobs:
           version="$(cat backend/cmd/server/VERSION)-ct.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}-${GITHUB_SHA:0:12}"
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "IMAGE=ghcr.io/$GITHUB_REPOSITORY:$version" >> "$GITHUB_ENV"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+        with:
+          platforms: arm64
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push Linux amd64 and arm64
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
-          platforms: linux/amd64
-          load: true
+          platforms: linux/amd64,linux/arm64
+          push: true
+          # 清单只保留两个运行平台，不加额外的证明清单。
+          provenance: false
+          sbom: false
           tags: ${{ env.IMAGE }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
@@ -42,17 +55,18 @@ jobs:
             COMMIT=${{ github.sha }}
             GOPROXY=https://proxy.golang.org,direct
             GOSUMDB=sum.golang.org
-      - name: Verify binary without a network
+      - name: Verify both published images and report digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          docker run --rm --network none --entrypoint /app/sub2api "$IMAGE" -version 2>&1 | grep -F "$VERSION (commit: $GITHUB_SHA,"
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Push to GHCR and report digest
-        run: |
-          docker push "$IMAGE"
-          digest="$(docker buildx imagetools inspect "$IMAGE" | awk '/^Digest:/ {print $2}')"
-          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-          printf '%s\n%s@%s\n' "$IMAGE" "${IMAGE%:*}" "$digest" | tee -a "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          ref="${IMAGE%:*}@$DIGEST"
+          docker buildx imagetools inspect "$IMAGE" --raw |
+            jq -e '[.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64","linux/arm64"]'
+          for arch in amd64 arm64; do
+            docker run --pull=always --platform "linux/$arch" --rm --network none \
+              --entrypoint /app/sub2api "$ref" -version 2>&1 |
+              grep -F "$VERSION (commit: $GITHUB_SHA,"
+            echo "linux/$arch verified" >> "$GITHUB_STEP_SUMMARY"
+          done
+          printf '%s\n%s\n' "$IMAGE" "$ref" | tee -a "$GITHUB_STEP_SUMMARY"

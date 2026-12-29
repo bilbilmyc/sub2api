@@ -74,4 +74,4 @@ git merge-base --is-ancestor HEAD origin/custom &&
   git push origin "HEAD:refs/tags/ct-image-$(git rev-parse --short=12 HEAD)"
 ```
 
-在 GitHub Actions 的 **Custom image** 查看完整镜像名与 digest。每次运行都有唯一版本，已存在的标签可直接在 Actions 中重跑。工作流只发布 `ghcr.io/bilbilmyc/sub2api` 的 linux/amd64 镜像，不覆盖 latest，不执行部署。若包为私有，拉取需要相应 GHCR 读取权限。不要推送 `v*` 标签来触发这个工作流。定制镜像只保留官方版本提示，升级和回退都通过替换自己的镜像进行。
+在 GitHub Actions 的 **Custom image** 查看完整镜像名与 digest。每次运行都有唯一版本，已存在的标签可直接在 Actions 中重跑。工作流只发布 `ghcr.io/bilbilmyc/sub2api` 的 Linux 双架构镜像（`linux/amd64`、`linux/arm64` 共用一个标签，拉取时自动匹配），不覆盖 latest，不执行部署。若包为私有，拉取需要相应 GHCR 读取权限。不要推送 `v*` 标签来触发这个工作流。定制镜像只保留官方版本提示，升级和回退都通过替换自己的镜像进行。
