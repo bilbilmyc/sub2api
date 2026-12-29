@@ -141,6 +141,9 @@ func TestVideoRelayAuthenticatedReceipt(t *testing.T) {
 			t.Error("invalid job")
 			return
 		}
+		if strings.Contains(j.Source, "files.example.org") && (j.PublicGroupID != 42 || j.IAMGroupID != 0 || msg.IAM) {
+			t.Error("public group or key mismatch")
+		}
 		out := result{Status: "ok", Size: size, ETag: "v1", Attempts: 1}
 		switch j.Op {
 		case "inspect":
@@ -194,6 +197,11 @@ func TestVideoRelayAuthenticatedReceipt(t *testing.T) {
 	dst, _ := url.Parse("https://upload.oaiusercontent.com/clip.mp4?sig=private-marker")
 	headers := map[string]string{"Authorization": "omit", "Cookie": "omit", "X-Ms-Version": "v"}
 	require.NoError(t, obj.Upload(t.Context(), dst, headers))
+	c.publicGroups = []int64{42}
+	pub, _ := url.Parse("https://files.example.org/clip?token=private-marker")
+	publicObject, err := c.InspectForGroup(t.Context(), pub, 42)
+	require.NoError(t, err)
+	require.NoError(t, publicObject.Upload(t.Context(), dst, headers))
 	dst.Path = "/bad.mp4"
 	require.ErrorIs(t, obj.Upload(t.Context(), dst, headers), ErrWorker)
 	_, err = c.Inspect(t.Context(), source("big.mp4"))
@@ -202,4 +210,37 @@ func TestVideoRelayAuthenticatedReceipt(t *testing.T) {
 	require.ErrorIs(t, err, ErrSource)
 	require.NoError(t, c.Health(t.Context()))
 	require.ErrorIs(t, c.Health(t.Context()), ErrWorker, "a valid receipt cannot be replayed for a new request")
+}
+
+func TestPublicRelayPolicy(t *testing.T) {
+	path := configFile(t, "https://relay.example.org/jobs", testHost)
+	cfg := map[string]any{}
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(data, &cfg))
+	load := func(ids []int64) (*Client, error) {
+		cfg["public_group_ids"] = ids
+		body, e := json.Marshal(cfg)
+		require.NoError(t, e)
+		require.NoError(t, os.WriteFile(path, body, 0600))
+		return Load(path)
+	}
+	u, err := url.Parse("https://files.example.org:8443/movie?token=test")
+	require.NoError(t, err)
+	c, err := Load(path)
+	require.NoError(t, err)
+	require.False(t, c.AllowsPublic(u, 42))
+	_, err = load([]int64{0, 42})
+	require.ErrorIs(t, err, ErrConfig)
+	c, err = load([]int64{42})
+	require.NoError(t, err)
+	require.True(t, c.AllowsPublic(u, 42))
+	require.False(t, c.AllowsPublic(u, 43))
+	require.False(t, c.AllowsPublic(u, 0))
+	require.False(t, c.Allows(u))
+	for _, raw := range []string{"http://files.example.org/a", "https://user@foo.org/a", "https://demo.local/a", "https://foo.example.org/a#secret", "https://files.example.org:65536/a", "https://10.0.0.2/a", "https://[::1]/a", "https://169.254.169.254/a", "https://a.tos-cn-beijing.volces.com/x.mp4", "https://a.tos-cn-beijing.ivolces.com/x.mp4", "https://a.tos-cn-beijing.volces.com/x?X-Tos-Signature=bad"} {
+		target, e := url.Parse(raw)
+		require.NoError(t, e)
+		require.False(t, c.AllowsPublic(target, 42), raw)
+	}
 }

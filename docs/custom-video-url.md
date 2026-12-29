@@ -5,7 +5,8 @@
 | 输入 | 完整 MP4 的传输路径 | 单片上限 |
 | --- | --- | --- |
 | 原有 `POST /v1/files` + `file_id` | 客户端 → Sub2API → 上游，原有删除接口保留 | 32 MiB |
-| 普通 HTTPS 直链 | 媒体站 → Sub2API 临时文件 → 上游，支持 OAuth 和已启用桥接的 API Key | 32 MiB |
+| 公网 HTTPS 函数中转 | 媒体站或 NAS → veFaaS 临时文件 → OpenAI 文件存储，仅直连 OpenAI OAuth | 256 MiB |
+| 旧版普通 HTTPS 直链（未启用公网中转时） | 媒体站 → Sub2API 临时文件 → 上游，支持 OAuth 和已启用桥接的 API Key | 32 MiB |
 | 已配置的 TOS 签名链接 | TOS → veFaaS → OpenAI 文件存储，仅直连 OpenAI OAuth | 256 MiB |
 | 已授权分组的 TOS 无签名链接 | veFaaS 用函数角色读取私有对象，再复用相同上传流程 | 256 MiB |
 
@@ -39,7 +40,13 @@ GATEWAY_CODEX_VIDEO_RELAY_CONFIG=/run/secrets/relay.json
 
 同组用户共享组内授权范围。隔离多租户时按分组分别指定桶或目录，避免给普通用户所在分组授权整个业务桶。
 
-## 可选的普通公网直链
+## 可选的公网 HTTPS 函数中转
+
+在同一份私有中转配置增加 `"public_group_ids": [42]`，示例 ID 换成内部视频组。应用的 URL 分组也必须允许该组。按[函数发布说明](../deploy/vefaas/README.md)先发布函数，再更新应用。功能默认关闭。开启后非 TOS 视频只通过函数读取，失败不会改走应用服务器。原 TOS 分支独立校验，不允许用通用公网入口绕过它。
+
+`video_url` 可以是 CDN、对象存储或 NAS 的公网 HTTPS 文件地址，允许有效签名参数和显式 HTTPS 端口，支持最多三次 HTTPS 跳转。需要可验证的 TLS 证书和直接返回的 MP4 字节，不能依赖浏览器登录、Cookie、页面脚本或额外认证头。保留查询参数，非 ASCII 域名请用 Punycode。客户端和反代应允许较长的非流式请求。外部源必须允许重复 GET，临时地址需覆盖预检与实际取片。
+
+## 旧版可选的普通公网直链
 
 先确认测试分组原有的文件上传和视频读取正常。OAuth 账号需要支持视频工具并关闭自动透传。API Key 账号需要单独启用视频读取桥接，上游需要支持 Files、Responses 和服务端 video_read。URL 功能默认关闭，已有账号开关不受影响。
 

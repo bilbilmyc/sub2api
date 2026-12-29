@@ -24,6 +24,10 @@ vendor = out / "package" / "Cryptodome"
 if not (vendor / "Cipher" / "AES.py").is_file():
     sys.exit("Install Linux pycryptodomex in ./package")
 runtime = {"key": cfg["key"], "hosts": cfg["hosts"], "probe_host": sys.argv[2]}
+groups = cfg.get("public_group_ids", [])
+if not isinstance(groups, list) or any(type(g) is not int or g <= 0 for g in groups):
+    sys.exit("Invalid public video groups")
+runtime["public_group_ids"] = groups
 if cfg.get("iam_key") or cfg.get("iam_rules"):
     iam = base64.b64decode(cfg["iam_key"], validate=True)
     if (
@@ -81,6 +85,7 @@ with zipfile.ZipFile("relay.zip", "w") as z:
         z.writestr(item, data, compress_type=zipfile.ZIP_DEFLATED)
 
     add("index.py", (root / "index.py").read_bytes())
+    add("public_https.py", (root / "public_https.py").read_bytes())
     add("runtime.json", json.dumps(runtime))
     for path in sorted((out / "package").rglob("*")):
         if (

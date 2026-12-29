@@ -10,37 +10,11 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/videorelay"
 )
 
 var errBlockedAddress = errors.New("blocked video address")
-
-// In addition to loopback, private and link-local addresses, exclude special
-// use, CGNAT, benchmark, translation and documentation networks.
-var specialNetworks = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"),
-	netip.MustParsePrefix("192.88.99.0/24"), netip.MustParsePrefix("198.18.0.0/15"),
-	netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
-	netip.MustParsePrefix("240.0.0.0/4"), netip.MustParsePrefix("168.63.129.16/32"),
-	netip.MustParsePrefix("2001::/23"), netip.MustParsePrefix("2001:db8::/32"),
-	netip.MustParsePrefix("2002::/16"), netip.MustParsePrefix("3fff::/20"),
-}
-
-func publicVideoIP(ip netip.Addr) bool {
-	ip = ip.Unmap()
-	if ip.Zone() != "" || !ip.IsGlobalUnicast() || ip.IsPrivate() {
-		return false
-	}
-	if ip.Is6() && ip.As16()[0]&0xe0 != 0x20 {
-		return false
-	}
-	for _, prefix := range specialNetworks {
-		if prefix.Contains(ip) {
-			return false
-		}
-	}
-	return true
-}
 
 func (d *Downloader) allowedURL(u *url.URL) bool {
 	if u == nil || u.Scheme != "https" || u.User != nil || u.Opaque != "" || u.Fragment != "" || (u.Port() != "" && u.Port() != "443") || strings.HasSuffix(u.Host, ":") {
@@ -55,7 +29,7 @@ func (d *Downloader) allowedURL(u *url.URL) bool {
 	if host == "" || strings.HasSuffix(host, ".") || strings.ContainsAny(host, "%\\") || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
 		return false
 	}
-	if ip, err := netip.ParseAddr(host); err == nil && !publicVideoIP(ip) {
+	if ip, err := netip.ParseAddr(host); err == nil && !videorelay.PublicVideoIP(ip) {
 		return false
 	}
 	return slices.Contains(d.hosts, host) || slices.Contains(d.hosts, "*")
@@ -87,7 +61,7 @@ func (d videoDialer) connect(ctx context.Context, network, address string) (net.
 		return nil, err
 	}
 	for _, ip := range ips {
-		if !publicVideoIP(ip) {
+		if !videorelay.PublicVideoIP(ip) {
 			return nil, errBlockedAddress
 		}
 	}

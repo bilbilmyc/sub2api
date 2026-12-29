@@ -8,12 +8,15 @@ import os
 import re
 import ssl
 import struct
+import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from Cryptodome.Cipher import AES
+from public_https import Rejected, open_url, require
 
 PROTOCOL = b"sub2-video-v1"
 LIMIT = 256 << 20
@@ -21,15 +24,6 @@ CHUNK = 256 << 10
 ROOT = Path(__file__).resolve().parent
 _seen = {}
 _lock = threading.Lock()
-
-
-class Rejected(Exception):
-    pass
-
-
-def require(ok, reason="invalid_source"):
-    if not ok:
-        raise Rejected(reason)
 
 
 def envelope(event):
@@ -262,7 +256,25 @@ def check_track(buf):
     return walk(0, len(buf), (b"trak", b"mdia", b"hdlr"))
 
 
-def inspect_mp4(host, path):
+@contextmanager
+def source_range(host, path, deadline, headers):
+    if host is None:
+        with open_url(path, deadline, headers) as obj:
+            yield obj
+        return
+    conn = http.client.HTTPSConnection(host, timeout=8)
+    try:
+        conn.request("GET", path, headers=headers)
+        yield conn.getresponse()
+    finally:
+        conn.close()
+
+
+class FullInspection(Exception):
+    pass
+
+
+def inspect_mp4(host, path, deadline=None):
     # GET signatures need not authorize HEAD. Read at most 12 bounded ranges.
     length = 0
     etag = ""
@@ -283,10 +295,15 @@ def inspect_mp4(host, path):
             }
             if etag:
                 headers["If-Match"] = etag
-            conn = http.client.HTTPSConnection(host, timeout=8)
-            try:
-                conn.request("GET", path, headers=headers)
-                obj = conn.getresponse()
+            with source_range(host, path, deadline, headers) as obj:
+                if host is None:
+                    if obj.status == 200:
+                        with staged_public(obj, deadline) as (_, info):
+                            raise FullInspection(info)
+                    if obj.status in (400, 403, 405, 416) or (
+                        obj.status == 206 and not strong_tag(obj)
+                    ):
+                        raise FullReadNeeded()
                 require(obj.status < 500, "source_unavailable")
                 require(obj.status == 206)
                 match = re.fullmatch(
@@ -302,11 +319,15 @@ def inspect_mp4(host, path):
                 offset = at
                 window = obj.read(size)
                 budget -= len(window)
-            finally:
-                conn.close()
         require(n <= len(window) - (at - offset))
         return window[at - offset : at - offset + n]
 
+    read(0, 8)
+    validate_mp4(read, length)
+    return {"status": "ok", "size": length, "etag": etag}
+
+
+def validate_mp4(read, length):
     at = 0
     track = media = False
     for _ in range(4096):
@@ -350,7 +371,69 @@ def inspect_mp4(host, path):
         if at == length:
             break
     require(at == length and track and media)
-    return {"status": "ok", "size": length, "etag": etag}
+
+
+def strong_tag(obj):
+    tag = obj.getheader("ETag", "")
+    return tag if re.fullmatch(r'"[!#-~]{0,180}"', tag) else ""
+
+
+@contextmanager
+def staged_public(obj, deadline):
+    # Support web servers that ignore Range or omit ETag or Content-Length.
+    # Never send an unvalidated response body to the upload destination.
+    check_status(obj.status, 200, "invalid_source")
+    raw_size = obj.getheader("Content-Length")
+    transfer = obj.getheader("Transfer-Encoding", "").lower()
+    require(not transfer or (transfer == "chunked" and raw_size is None))
+    if raw_size is not None:
+        require(re.fullmatch(r"[0-9]{1,20}", raw_size))
+        require(0 < int(raw_size) <= LIMIT, "too_large")
+    size = 0
+    digest = hashlib.sha256()
+    with tempfile.TemporaryFile() as f:
+        while True:
+            require(time.monotonic() < deadline, "deadline")
+            data = obj.read(min(CHUNK, LIMIT + 1 - size))
+            if not data:
+                break
+            size += len(data)
+            require(size <= LIMIT, "too_large")
+            digest.update(data)
+            f.write(data)
+        require(raw_size is None or int(raw_size) == size)
+        budget = 8 << 20
+
+        def read(at, n):
+            nonlocal budget
+            require(0 <= n <= budget and 0 <= at <= size - n)
+            budget -= n
+            f.seek(at)
+            data = f.read(n)
+            require(len(data) == n)
+            return data
+
+        validate_mp4(read, size)
+        f.seek(0)
+        yield f, {"status": "ok", "size": size, "etag": "sha256:" + digest.hexdigest()}
+
+
+class FullReadNeeded(Exception):
+    pass
+
+
+def inspect_public(raw, deadline):
+    # Use the TOS range parser on servers with a stable validator.
+    try:
+        return inspect_mp4(None, raw, deadline)
+    except FullInspection as done:
+        return done.args[0]
+    except FullReadNeeded:
+        with (
+            open_url(raw, deadline, {}) as obj,
+            staged_public(obj, deadline) as (_, info),
+        ):
+            return info
 
 
 def check_status(status, expected, reason):
@@ -378,12 +461,47 @@ def wait_continue(sock):
         sock.settimeout(30)
 
 
-def put_once(job, hosts, deadline):
+@contextmanager
+def transfer_source(job, hosts, deadline):
+    size = job["size"]
+    if "public_group_id" in job:
+        tag = job["etag"]
+        headers = {} if tag.startswith("sha256:") else {"If-Match": tag}
+        with open_url(job["source"], deadline, headers) as obj:
+            if headers:
+                require(strong_tag(obj) == tag)
+            with staged_public(obj, deadline) as (f, info):
+                require(info["size"] == size and (headers or info["etag"] == tag))
+                yield f
+        return
     src_host, src_path = endpoint(job["source"], hosts)
+    src = http.client.HTTPSConnection(src_host, timeout=20)
+    try:
+        src.request(
+            "GET",
+            src_path,
+            headers={"If-Match": job["etag"], "Accept-Encoding": "identity"},
+        )
+        obj = src.getresponse()
+        check_status(obj.status, 200, "invalid_source")
+        require(
+            obj.getheader("ETag") == job["etag"]
+            and obj.getheader("Content-Length") == str(size)
+            and not obj.getheader("Transfer-Encoding")
+            and obj.getheader("Content-Encoding", "identity") == "identity"
+        )
+        yield obj
+    finally:
+        src.close()
+
+
+def put_once(job, hosts, deadline):
     verify = job["op"] == "verify"
     if verify:
         require(
-            "iam_group_id" in job and "destination" not in job and "headers" not in job
+            ("iam_group_id" in job or "public_group_id" in job)
+            and "destination" not in job
+            and "headers" not in job
         )
     else:
         dst_host, dst_path = endpoint(job["destination"])
@@ -417,52 +535,39 @@ def put_once(job, hosts, deadline):
         }
     )
     headers.setdefault("content-type", "video/mp4")
-    src = http.client.HTTPSConnection(src_host, timeout=20)
-    dst = None if verify else http.client.HTTPSConnection(dst_host, timeout=30)
+    dst = None
     try:
-        src.request(
-            "GET",
-            src_path,
-            headers={"If-Match": job["etag"], "Accept-Encoding": "identity"},
-        )
-        obj = src.getresponse()
-        check_status(obj.status, 200, "invalid_source")
-        require(
-            obj.getheader("ETag") == job["etag"]
-            and obj.getheader("Content-Length") == str(size)
-            and not obj.getheader("Transfer-Encoding")
-            and obj.getheader("Content-Encoding", "identity") == "identity"
-        )
-        if dst is not None:
-            dst.request("PUT", dst_path, headers=headers)
-            wait_continue(dst.sock)
-        digest = hashlib.sha256()
-        sent = 0
-        while sent < size:
-            require(time.monotonic() < deadline, "deadline")
-            part = obj.read(min(size - sent, CHUNK))
-            if not part:
-                raise EOFError()
+        with transfer_source(job, hosts, deadline) as obj:
+            if not verify:
+                dst = http.client.HTTPSConnection(dst_host, timeout=30)
+                dst.request("PUT", dst_path, headers=headers)
+                wait_continue(dst.sock)
+            digest = hashlib.sha256()
+            sent = 0
+            while sent < size:
+                require(time.monotonic() < deadline, "deadline")
+                part = obj.read(min(size - sent, CHUNK))
+                if not part:
+                    raise EOFError()
+                if dst is not None:
+                    dst.send(part)
+                digest.update(part)
+                sent += len(part)
             if dst is not None:
-                dst.send(part)
-            digest.update(part)
-            sent += len(part)
-        if dst is not None:
-            reply = dst.getresponse()
-            check_status(reply.status, 201, "upload_failed")
-        return {
-            "status": "ok",
-            "size": sent,
-            "sha256": digest.hexdigest(),
-            "etag": job["etag"],
-        }
+                reply = dst.getresponse()
+                check_status(reply.status, 201, "upload_failed")
+            return {
+                "status": "ok",
+                "size": sent,
+                "sha256": digest.hexdigest(),
+                "etag": job["etag"],
+            }
     finally:
-        src.close()
         if dst is not None:
             dst.close()
 
 
-def execute(job, hosts, probe_host, rules=(), context=None):
+def execute(job, hosts, probe_host, rules=(), context=None, public_groups=()):
     deadline = time.monotonic() + 172
     attempts = 0
     original = job
@@ -470,7 +575,14 @@ def execute(job, hosts, probe_host, rules=(), context=None):
         attempts += 1
         try:
             source_hosts = hosts
-            if "iam_group_id" in job:
+            if "public_group_id" in job:
+                gid = job["public_group_id"]
+                require(type(gid) is int and gid > 0 and gid in public_groups)
+                require(
+                    "iam_group_id" not in job
+                    and job["op"] in ("inspect", "verify", "upload")
+                )
+            elif "iam_group_id" in job:
                 # Sign separately for each invocation. Never return the URL.
                 job = {
                     **original,
@@ -497,7 +609,10 @@ def execute(job, hosts, probe_host, rules=(), context=None):
                 finally:
                     conn.close()
             elif job["op"] == "inspect":
-                result = inspect_mp4(*endpoint(job["source"], source_hosts))
+                if "public_group_id" in job:
+                    result = inspect_public(job["source"], deadline)
+                else:
+                    result = inspect_mp4(*endpoint(job["source"], source_hosts))
             elif job["op"] in ("upload", "verify"):
                 result = put_once(job, source_hosts, deadline)
             else:
@@ -505,6 +620,8 @@ def execute(job, hosts, probe_host, rules=(), context=None):
             return {**result, "attempts": attempts}
         except Rejected as exc:
             return {"status": str(exc), "attempts": attempts}
+        except (ValueError, UnicodeError, struct.error):
+            return {"status": "invalid_source", "attempts": attempts}
         except ssl.SSLCertVerificationError:
             break
         except (OSError, EOFError, http.client.HTTPException):
@@ -526,7 +643,12 @@ def handler(event, context):
             raise ValueError()
         nonce, job = unpack(msg, key)
         result = execute(
-            job, set(cfg["hosts"]), cfg["probe_host"], cfg.get("iam_rules", ()), context
+            job,
+            set(cfg["hosts"]),
+            cfg["probe_host"],
+            cfg.get("iam_rules", ()),
+            context,
+            cfg.get("public_group_ids", ()),
         )
         cipher = AES.new(key, AES.MODE_GCM, nonce=os.urandom(12))
         cipher.update(PROTOCOL + b"/reply/" + nonce)

@@ -37,12 +37,13 @@ var (
 )
 
 type Client struct {
-	endpoint  string
-	hosts     map[string]bool
-	cipher    cipher.AEAD
-	iamCipher cipher.AEAD
-	iamRules  []iamRule
-	http      *http.Client
+	endpoint     string
+	hosts        map[string]bool
+	cipher       cipher.AEAD
+	iamCipher    cipher.AEAD
+	iamRules     []iamRule
+	publicGroups []int64
+	http         *http.Client
 }
 
 // Only trusted local configuration grants a group access to an unsigned URL.
@@ -76,11 +77,12 @@ func validKey(key string) bool {
 
 func Load(path string) (*Client, error) {
 	var cfg struct {
-		Endpoint string
-		Key      string
-		Hosts    []string
-		IAMKey   string    `json:"iam_key"`
-		IAMRules []iamRule `json:"iam_rules"`
+		Endpoint       string
+		Key            string
+		Hosts          []string
+		IAMKey         string    `json:"iam_key"`
+		IAMRules       []iamRule `json:"iam_rules"`
+		PublicGroupIDs []int64   `json:"public_group_ids"`
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -121,10 +123,16 @@ func Load(path string) (*Client, error) {
 	}
 	c := &Client{
 		endpoint: cfg.Endpoint, hosts: hosts, cipher: aead,
+		publicGroups: cfg.PublicGroupIDs,
 		http: &http.Client{
 			Timeout:       220 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
+	}
+	for _, groupID := range cfg.PublicGroupIDs {
+		if groupID <= 0 {
+			return nil, ErrConfig
+		}
 	}
 	if cfg.IAMKey != "" || len(cfg.IAMRules) != 0 {
 		iamKey, err := base64.StdEncoding.DecodeString(cfg.IAMKey)
@@ -208,24 +216,26 @@ func (c *Client) iamAllowed(u *url.URL, groupID int64, upload bool) bool {
 
 // A reference stays in memory only and is never serialized into the model request.
 type Object struct {
-	client     *Client
-	source     string
-	etag       string
-	size       int64
-	iamGroupID int64
+	client        *Client
+	source        string
+	etag          string
+	size          int64
+	iamGroupID    int64
+	publicGroupID int64
 }
 
 func (o *Object) Size() int64 { return o.size }
 
 type job struct {
-	IAMGroupID  int64             `json:"iam_group_id,omitempty"`
-	Op          string            `json:"op"`
-	Expires     int64             `json:"expires"`
-	Source      string            `json:"source,omitempty"`
-	ETag        string            `json:"etag,omitempty"`
-	Size        int64             `json:"size,omitempty"`
-	Destination string            `json:"destination,omitempty"`
-	Headers     map[string]string `json:"headers,omitempty"`
+	PublicGroupID int64             `json:"public_group_id,omitempty"`
+	IAMGroupID    int64             `json:"iam_group_id,omitempty"`
+	Op            string            `json:"op"`
+	Expires       int64             `json:"expires"`
+	Source        string            `json:"source,omitempty"`
+	ETag          string            `json:"etag,omitempty"`
+	Size          int64             `json:"size,omitempty"`
+	Destination   string            `json:"destination,omitempty"`
+	Headers       map[string]string `json:"headers,omitempty"`
 }
 
 type result struct {
@@ -321,14 +331,19 @@ func (c *Client) Inspect(ctx context.Context, u *url.URL) (*Object, error) {
 }
 
 func (c *Client) InspectForGroup(ctx context.Context, u *url.URL, groupID int64) (*Object, error) {
+	var publicID int64
+	timeout := 35 * time.Second
 	if c.Allows(u) {
 		groupID = 0
+	} else if c.AllowsPublic(u, groupID) {
+		publicID, groupID = groupID, 0
+		timeout = 200 * time.Second // A NAS may require a complete GET during inspection.
 	} else if !c.AllowsIAM(u, groupID) {
 		return nil, ErrSource
 	}
-	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	out, err := c.call(ctx, job{Op: "inspect", Source: u.String(), IAMGroupID: groupID})
+	out, err := c.call(ctx, job{Op: "inspect", Source: u.String(), IAMGroupID: groupID, PublicGroupID: publicID})
 	if err != nil {
 		return nil, err
 	}
@@ -338,7 +353,7 @@ func (c *Client) InspectForGroup(ctx context.Context, u *url.URL, groupID int64)
 	if out.Size < 24 || out.ETag == "" || len(out.ETag) > 192 {
 		return nil, ErrSource
 	}
-	return &Object{client: c, source: u.String(), etag: out.ETag, size: out.Size, iamGroupID: groupID}, nil
+	return &Object{client: c, source: u.String(), etag: out.ETag, size: out.Size, iamGroupID: groupID, publicGroupID: publicID}, nil
 }
 
 func (o *Object) Upload(ctx context.Context, u *url.URL, headers map[string]string) error {
@@ -364,14 +379,14 @@ func (o *Object) Upload(ctx context.Context, u *url.URL, headers map[string]stri
 
 // VerifyRead is an operator-only check. No destination or video bytes are returned.
 func (o *Object) VerifyRead(ctx context.Context) error {
-	if o == nil || o.iamGroupID <= 0 {
+	if o == nil || (o.iamGroupID <= 0 && o.publicGroupID <= 0) {
 		return ErrSource
 	}
 	return o.transfer(ctx, "verify", "", nil)
 }
 
 func (o *Object) transfer(ctx context.Context, op, destination string, headers map[string]string) error {
-	out, err := o.client.call(ctx, job{Op: op, Source: o.source, Size: o.size, ETag: o.etag, Destination: destination, Headers: headers, IAMGroupID: o.iamGroupID})
+	out, err := o.client.call(ctx, job{Op: op, Source: o.source, Size: o.size, ETag: o.etag, Destination: destination, Headers: headers, IAMGroupID: o.iamGroupID, PublicGroupID: o.publicGroupID})
 	if err != nil {
 		return err
 	}

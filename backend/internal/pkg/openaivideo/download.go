@@ -86,13 +86,13 @@ func (d *Downloader) Download(ctx context.Context, uid int64, input *URLInput) (
 		return Source{}, nil, invalidURL
 	}
 	useRelay := d.relay.Allows(input.target)
-	if input.iamGroupID != 0 {
-		if !slices.Contains(d.groups, input.iamGroupID) || !d.relay.AllowsIAMUpload(input.target, input.iamGroupID) {
+	if input.relayGroupID != 0 {
+		if !slices.Contains(d.groups, input.relayGroupID) || (!d.relay.AllowsIAMUpload(input.target, input.relayGroupID) && !d.relay.AllowsPublic(input.target, input.relayGroupID)) {
 			return Source{}, nil, invalidURL
 		}
 		useRelay = true
 	}
-	if !useRelay && !d.allowedURL(input.target) {
+	if !useRelay && (d.relay.PublicEnabled() || !d.allowedURL(input.target)) {
 		return Source{}, nil, invalidURL
 	}
 	if failure := d.reserve(uid); failure != nil {
@@ -106,12 +106,12 @@ func (d *Downloader) Download(ctx context.Context, uid int64, input *URLInput) (
 			release()
 			return Source{}, nil, invalidURL
 		}
-		object, err := d.relay.InspectForGroup(ctx, input.target, input.iamGroupID)
+		object, err := d.relay.InspectForGroup(ctx, input.target, input.relayGroupID)
 		if err != nil {
 			release()
 			switch {
 			case errors.Is(err, videorelay.ErrSource):
-				return Source{}, nil, &DownloadError{400, "invalid_video_source", "TOS object is not an accessible MP4"}
+				return Source{}, nil, &DownloadError{400, "invalid_video_source", "Video source is not an accessible MP4"}
 			case errors.Is(err, videorelay.ErrLarge):
 				return Source{}, nil, &DownloadError{413, "file_too_large", "Video exceeds the 256 MiB relay limit"}
 			default:
