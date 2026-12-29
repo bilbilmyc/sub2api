@@ -192,7 +192,7 @@ func TestUploadCreatesPutsAndFinalizes(t *testing.T) {
 		return nil
 	}
 
-	ref, err := newRemote(transport).Upload(context.Background(), []byte("hello"), "gpt-6.3-astra")
+	ref, err := newRemote(transport).Upload(context.Background(), memorySource([]byte("hello")), "gpt-6.3-astra")
 	if err != nil {
 		t.Fatalf("Upload() error = %v", err)
 	}
@@ -249,7 +249,7 @@ func TestUploadRejectsUnsafeUploadURLsAndOmitsSignatures(t *testing.T) {
 				}
 				return nil
 			}}
-			if _, err := newRemote(transport).Upload(context.Background(), []byte("hello"), ""); err == nil {
+			if _, err := newRemote(transport).Upload(context.Background(), memorySource([]byte("hello")), ""); err == nil {
 				t.Fatal("Upload() error = nil, want rejection")
 			}
 			if len(transport.all()) != 1 {
@@ -267,7 +267,7 @@ func TestUploadRejectsUnsafeUploadURLsAndOmitsSignatures(t *testing.T) {
 		}
 		return nil
 	}}
-	_, err := newRemote(transport).Upload(context.Background(), []byte("hello"), "")
+	_, err := newRemote(transport).Upload(context.Background(), memorySource([]byte("hello")), "")
 	if err == nil {
 		t.Fatal("Upload() error = nil")
 	}
@@ -286,7 +286,7 @@ func TestPutBlobRetriesAndHonorsCancellation(t *testing.T) {
 	}}
 	t.Run("attempt limit", func(t *testing.T) {
 		sleeps := noSleep(t)
-		errPut := putBlob(t.Context(), transport.Do, target, nil, []byte("hello"))
+		errPut := putBlob(t.Context(), transport.Do, target, nil, memorySource([]byte("hello")))
 		if errPut == nil || !strings.Contains(errPut.Error(), "status 503") {
 			t.Fatalf("putBlob() error = %v, want status 503", errPut)
 		}
@@ -304,7 +304,7 @@ func TestPutBlobRetriesAndHonorsCancellation(t *testing.T) {
 			return waitCtx.Err()
 		}
 		before := len(transport.all())
-		if errPut := putBlob(ctx, transport.Do, target, nil, []byte("hello")); !errors.Is(errPut, context.Canceled) {
+		if errPut := putBlob(ctx, transport.Do, target, nil, memorySource([]byte("hello"))); !errors.Is(errPut, context.Canceled) {
 			t.Fatalf("putBlob() error = %v, want context.Canceled", errPut)
 		}
 		if puts := len(transport.all()) - before; puts != 1 {
@@ -636,7 +636,7 @@ func TestViewEnforcesRemainingFrameBudgetDuringReadAndDecodeAndIdleTimeout(t *te
 				}, nil
 			},
 		}
-		_, errCreate := rCreate.Upload(t.Context(), []byte("hello"), "gpt-5.4")
+		_, errCreate := rCreate.Upload(t.Context(), memorySource([]byte("hello")), "gpt-5.4")
 		if errCreate == nil || !strings.Contains(errCreate.Error(), "timed out") {
 			t.Fatalf("stalled create body Upload() error = %v, want timed out", errCreate)
 		}
@@ -656,7 +656,7 @@ func TestViewEnforcesRemainingFrameBudgetDuringReadAndDecodeAndIdleTimeout(t *te
 				return nil, errors.New("unexpected request")
 			},
 		}
-		_, errPut := rPut.Upload(t.Context(), []byte("hello"), "gpt-5.4")
+		_, errPut := rPut.Upload(t.Context(), memorySource([]byte("hello")), "gpt-5.4")
 		if errPut == nil || strings.Contains(errPut.Error(), "secret-signature") {
 			t.Fatalf("stalled PUT Upload() error = %v", errPut)
 		}
@@ -742,7 +742,7 @@ func TestViewEnforcesRemainingFrameBudgetDuringReadAndDecodeAndIdleTimeout(t *te
 			idx++
 			return response(code, "", "", "Retry-After", "1")
 		}}
-		if err := putBlob(t.Context(), putTr.Do, target, nil, []byte("hello")); err != nil {
+		if err := putBlob(t.Context(), putTr.Do, target, nil, memorySource([]byte("hello"))); err != nil {
 			t.Fatalf("putBlob retry across 408/429/500 failed: %v", err)
 		}
 		if idx != len(statuses) {

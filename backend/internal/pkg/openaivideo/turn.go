@@ -28,7 +28,7 @@ type FrameModeratorFunc func(ctx context.Context, frames []string) error
 type stagedFile struct {
 	id       string
 	filename string
-	data     []byte
+	source   Source
 }
 
 // WithFile attaches a caller-verified staged video file to ctx without placing
@@ -40,11 +40,7 @@ func WithFile(ctx context.Context, id string, data []byte) context.Context {
 // WithFileWithName behaves like WithFile and records the sanitized upload
 // filename for upstream API-key relay uploads.
 func WithFileWithName(ctx context.Context, id, filename string, data []byte) context.Context {
-	return context.WithValue(ctx, fileKey{}, stagedFile{
-		id:       id,
-		filename: sanitizeFilename(filename),
-		data:     data,
-	})
+	return WithSource(ctx, id, filename, memorySource(data))
 }
 
 // WithClientModel records the client-requested model name before channel or
@@ -89,11 +85,6 @@ func fileFromContext(ctx context.Context) stagedFile {
 	}
 	file, _ := ctx.Value(fileKey{}).(stagedFile)
 	return file
-}
-
-// File returns the staged video bytes attached to ctx, or nil when absent.
-func File(ctx context.Context) []byte {
-	return fileFromContext(ctx).data
 }
 
 // FileID returns the staged video file ID attached to ctx, or empty when absent.
@@ -247,7 +238,7 @@ func RewriteReferenceFileID(body []byte, expectedFileID, upstreamFileID string) 
 
 // Viewer uploads a staged video and extracts sampled frames for a single request.
 type Viewer interface {
-	Upload(ctx context.Context, data []byte, model string) (string, error)
+	Upload(ctx context.Context, data Source, model string) (string, error)
 	View(ctx context.Context, ref string, start, end, fps float64) ([]string, error)
 }
 
@@ -299,7 +290,7 @@ func (t *Turn) Prepare(ctx context.Context, finalPayload []byte) error {
 		return TurnError{reason: "video frames missing from the final payload"}
 	}
 	if t.ref == "" {
-		ref, err := t.viewer.Upload(ctx, File(ctx), model.String())
+		ref, err := t.viewer.Upload(ctx, RequestSource(ctx), model.String())
 		if err != nil || ref == "" {
 			return VideoFailure(ctx, err)
 		}
@@ -312,7 +303,7 @@ func (t *Turn) Prepare(ctx context.Context, finalPayload []byte) error {
 // closed rather than degrading into a text-only guess.
 func Run(ctx context.Context, body []byte, v Viewer, infer func([]byte, *Turn) ([]byte, error)) (out []byte, errRun error) {
 	file := fileFromContext(ctx)
-	if id, matched, errRef := Reference(body); !matched || errRef != nil || len(file.data) == 0 || id != file.id {
+	if id, matched, errRef := Reference(body); !matched || errRef != nil || file.source.Size == 0 || id != file.id {
 		return nil, TurnError{reason: "invalid hosted video request"}
 	}
 	workingLease := WorkingLeaseFromContext(ctx)

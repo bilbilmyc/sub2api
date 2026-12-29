@@ -113,7 +113,7 @@ func ffmpegFixtures(t *testing.T) map[string][]byte {
 func topLevelTypes(t *testing.T, data []byte) []string {
 	t.Helper()
 	var types []string
-	if err := childBoxes(data, func(b mp4Box) error {
+	if err := memorySource(data).boxes(new(int), func(b mp4Box) error {
 		types = append(types, b.typ)
 		return nil
 	}); err != nil {

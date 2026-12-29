@@ -3,6 +3,7 @@ package openaivideo
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -21,9 +22,10 @@ type fakeViewer struct {
 	err            error
 }
 
-func (v *fakeViewer) Upload(_ context.Context, b []byte, _ string) (string, error) {
+func (v *fakeViewer) Upload(_ context.Context, b Source, _ string) (string, error) {
 	v.uploads++
-	if string(b) != "control" {
+	data, err := io.ReadAll(b.Open())
+	if err != nil || string(data) != "control" {
 		return "", errors.New("wrong media")
 	}
 	return "sediment://file_example", nil
@@ -222,7 +224,7 @@ type flexibleViewer struct {
 	views int
 }
 
-func (v *flexibleViewer) Upload(_ context.Context, _ []byte, _ string) (string, error) {
+func (v *flexibleViewer) Upload(_ context.Context, _ Source, _ string) (string, error) {
 	return "sediment://file_example", nil
 }
 
@@ -584,7 +586,7 @@ type scriptedTurnViewer struct {
 	fn    func(call int) ([]string, error)
 }
 
-func (v *scriptedTurnViewer) Upload(_ context.Context, _ []byte, _ string) (string, error) {
+func (v *scriptedTurnViewer) Upload(_ context.Context, _ Source, _ string) (string, error) {
 	return "sediment://file_eov", nil
 }
 

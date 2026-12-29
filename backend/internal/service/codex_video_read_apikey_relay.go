@@ -92,7 +92,7 @@ func sanitizeMultipartHeaderFilename(name string) string {
 	return cleaned
 }
 
-func buildZeroCopyVideoMultipartBody(filename string, videoData []byte) (contentType string, contentLength int64, openBody func() io.ReadCloser) {
+func buildZeroCopyVideoMultipartBody(filename string, videoData openaivideo.Source) (contentType string, contentLength int64, openBody func() io.ReadCloser) {
 	boundary := multipart.NewWriter(io.Discard).Boundary()
 	safeFilename := sanitizeMultipartHeaderFilename(filename)
 
@@ -105,11 +105,11 @@ func buildZeroCopyVideoMultipartBody(filename string, videoData []byte) (content
 		"\"\r\nContent-Type: video/mp4\r\n\r\n")
 	suffixBytes := []byte("\r\n--" + boundary + "--\r\n")
 	contentType = "multipart/form-data; boundary=" + boundary
-	contentLength = int64(len(prefixBytes)) + int64(len(videoData)) + int64(len(suffixBytes))
+	contentLength = int64(len(prefixBytes)) + videoData.Size + int64(len(suffixBytes))
 	openBody = func() io.ReadCloser {
 		return io.NopCloser(io.MultiReader(
 			bytes.NewReader(prefixBytes),
-			bytes.NewReader(videoData),
+			videoData.Open(),
 			bytes.NewReader(suffixBytes),
 		))
 	}
@@ -206,7 +206,7 @@ func (s *OpenAIGatewayService) uploadOpenAIAPIKeyVideoFile(
 	token string,
 	proxyURL string,
 	filename string,
-	videoData []byte,
+	videoData openaivideo.Source,
 	upstreamModel string,
 ) (string, error) {
 	uploadCtx, cancelUpload := context.WithTimeout(ctx, openAIVideoAPIKeyUploadTimeout)
@@ -442,10 +442,10 @@ func (s *OpenAIGatewayService) forwardOpenAIAPIKeyVideoRead(
 	body []byte,
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
-	videoData := openaivideo.File(ctx)
+	videoData := openaivideo.RequestSource(ctx)
 	localFileID := openaivideo.FileID(ctx)
 	videoFilename := openaivideo.FileName(ctx)
-	if refID, matched, refErr := openaivideo.Reference(body); !matched || refErr != nil || len(videoData) == 0 || refID != localFileID {
+	if refID, matched, refErr := openaivideo.Reference(body); !matched || refErr != nil || videoData.Size == 0 || refID != localFileID {
 		err := openaivideo.NewTurnError("invalid hosted video request")
 		return nil, s.writeOpenAIVideoLocalError(c, http.StatusUnprocessableEntity, "invalid_request_error", err.Error(), err)
 	}

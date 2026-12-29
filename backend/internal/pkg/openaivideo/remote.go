@@ -158,21 +158,21 @@ func frameByteBudgetFromContext(ctx context.Context) int {
 
 // Upload stores data as an upstream file and returns its sediment:// reference.
 // A non-empty model attributes the upload to the video_view action.
-func (r Remote) Upload(ctx context.Context, data []byte, model string) (string, error) {
+func (r Remote) Upload(ctx context.Context, data Source, model string) (string, error) {
 	if err := r.checkReady(); err != nil {
 		return "", err
 	}
-	if len(data) == 0 {
+	if data.Size <= 0 {
 		return "", errors.New("openaivideo: empty upload")
 	}
-	if len(data) > uploadLimit {
-		return "", fmt.Errorf("openaivideo: video is too large: %d bytes exceeds the limit of %d bytes", len(data), uploadLimit)
+	if data.Size > uploadLimit {
+		return "", fmt.Errorf("openaivideo: video is too large: %d bytes exceeds the limit of %d bytes", data.Size, uploadLimit)
 	}
 
 	createDoc := ojson.NewDocString(`{}`)
 	if err := setAll(createDoc,
-		"file_name", videoFileName(data),
-		"file_size", len(data),
+		"file_name", defaultFilename,
+		"file_size", data.Size,
 		"use_case", fileUseCase,
 	); err != nil {
 		return "", err
@@ -495,7 +495,7 @@ func (r Remote) finalize(ctx context.Context, fileID string, body []byte) error 
 
 // putBlob sends the video bytes to the signed upload URL without credentials.
 // Errors report only the hostname because the query string holds the signature.
-func putBlob(ctx context.Context, do HTTPDoFunc, target *url.URL, uploadHeaders map[string]string, data []byte) error {
+func putBlob(ctx context.Context, do HTTPDoFunc, target *url.URL, uploadHeaders map[string]string, data Source) error {
 	host := target.Hostname()
 	started := nowFunc()
 	uploadCtx, cancelUpload := withStageTimeout(ctx, blobUploadTimeout)
@@ -503,12 +503,13 @@ func putBlob(ctx context.Context, do HTTPDoFunc, target *url.URL, uploadHeaders 
 	for attempt := 1; ; attempt++ {
 		requestID := uuid.NewString()
 		attemptCtx, cancelAttempt := withStageTimeout(uploadCtx, blobAttemptTimeout)
-		req, err := http.NewRequestWithContext(attemptCtx, http.MethodPut, target.String(), bytes.NewReader(data))
+		req, err := http.NewRequestWithContext(attemptCtx, http.MethodPut, target.String(), data.Open())
 		if err != nil {
 			cancelAttempt()
 			return fmt.Errorf("openaivideo: build blob upload request for %s", host)
 		}
-		req.ContentLength = int64(len(data))
+		req.ContentLength = data.Size
+		req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(data.Open()), nil }
 		req.Header.Set("x-ms-blob-type", "BlockBlob")
 		req.Header.Set("x-ms-client-request-id", requestID)
 		for name, value := range uploadHeaders {
@@ -1226,13 +1227,6 @@ func framesFromResult(result []byte, maxFrameBytes int, lease *WorkingLease) ([]
 		return nil, 0, fmt.Errorf("%w: %s", ErrNoVideoFrames, truncate(text))
 	}
 	return frames, totalBytes, nil
-}
-
-func videoFileName(data []byte) string {
-	if bytes.HasPrefix(data, []byte{0x1a, 0x45, 0xdf, 0xa3}) {
-		return "video.webm"
-	}
-	return "video.mp4"
 }
 
 func validImageMIME(mimeType string) bool {
