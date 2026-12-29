@@ -3,6 +3,7 @@ name: Security Scan
 on:
   push:
     # custom 提交已在分支上检查，手动打镜像标签时不重复跑。
+    branches: ['**']
     tags-ignore: ['ct-image-*']
   pull_request:
   schedule:
