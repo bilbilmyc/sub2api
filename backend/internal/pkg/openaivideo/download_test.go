@@ -3,6 +3,7 @@ package openaivideo
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -136,7 +137,8 @@ func TestVideoURLDownloadLifetime(t *testing.T) {
 	require.Equal(t, 2, gets)
 	require.Zero(t, d.total.active)
 	require.Positive(t, d.total.bytes)
-	f := s.reader.(*os.File)
+	f, ok := s.reader.(*os.File)
+	require.True(t, ok)
 	info, err := f.Stat()
 	require.NoError(t, err)
 	require.Equal(t, os.FileMode(0600), info.Mode().Perm())
@@ -241,4 +243,32 @@ func TestVideoURLConcurrency(t *testing.T) {
 	}
 	require.Zero(t, d.total)
 	require.Empty(t, d.users)
+}
+
+// Exercise the exact boundary with a generated mdat, without allocating an
+// MP4-sized byte slice. A second Open must begin at zero on the same file.
+func TestVideoURLMaximumFileAndReplay(t *testing.T) {
+	data := mp4Fixtures(t)["faststart"]
+	pos := bytes.Index(data, []byte("mdat")) - 4
+	require.Positive(t, pos)
+	binary.BigEndian.PutUint32(data[pos:pos+4], uint32(DefaultMaxFileBytes-int64(pos)))
+	d := NewDownloader([]string{"cdn.example.org"}, nil, t.TempDir())
+	d.httpClient.Transport = cdnTransport(func(*http.Request) (*http.Response, error) {
+		stream := io.MultiReader(bytes.NewReader(data), zeroStream{})
+		return videoResponse(io.LimitReader(stream, DefaultMaxFileBytes)), nil
+	})
+	s, closeFile, failure := d.Download(t.Context(), 1, testInput(t, d))
+	require.Nil(t, failure)
+	defer closeFile()
+	require.Equal(t, DefaultMaxFileBytes, s.Size)
+	for range 2 {
+		r := s.Open()
+		head := make([]byte, len(data))
+		_, err := io.ReadFull(r, head)
+		require.NoError(t, err)
+		require.Equal(t, data, head)
+		size, err := io.Copy(io.Discard, r)
+		require.NoError(t, err)
+		require.Equal(t, DefaultMaxFileBytes, size+int64(len(head)))
+	}
 }

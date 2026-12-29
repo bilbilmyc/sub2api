@@ -117,7 +117,9 @@ func (d *Downloader) client() *http.Client {
 			if len(via) > 3 || len(req.URL.String()) > 8192 || !d.allowedURL(req.URL) {
 				return errBlockedAddress
 			}
-			req.Header = http.Header{"Accept-Encoding": []string{"identity"}}
+			// Discard the automatic Referer too: it may contain a signed query.
+			clear(req.Header)
+			req.Header.Set("Accept-Encoding", "identity")
 			return nil
 		},
 	}

@@ -90,7 +90,7 @@ func TestVideoURLAPIKeyRelay(t *testing.T) {
 			require.Contains(t, string(b), string(routeTestMP4Bytes()))
 			again, err := r.GetBody()
 			require.NoError(t, err)
-			defer again.Close()
+			defer func() { _ = again.Close() }()
 			replay, err := io.ReadAll(again)
 			require.NoError(t, err)
 			require.Equal(t, b, replay)

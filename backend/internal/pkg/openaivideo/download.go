@@ -134,7 +134,7 @@ func (d *Downloader) fetch(ctx context.Context, input *URLInput, file *os.File) 
 	if err != nil {
 		return Source{}, fetchFailure(ctx, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return Source{}, downloadFailed
 	}
