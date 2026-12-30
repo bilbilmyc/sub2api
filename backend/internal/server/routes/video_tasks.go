@@ -33,6 +33,7 @@ type videoTasks struct {
 	enabled    func(context.Context, *service.APIKey) bool
 	groups     []int64
 	slots      chan struct{}
+	draining   func() bool
 }
 
 func RegisterVideoTaskRoutes(r *gin.Engine, gateway *handler.OpenAIGatewayHandler, auth middleware.APIKeyAuthMiddleware, cfg *config.Config, db *redis.Client) {
@@ -44,7 +45,7 @@ func RegisterVideoTaskRoutes(r *gin.Engine, gateway *handler.OpenAIGatewayHandle
 	downloader := openaivideo.NewDownloader(g.CodexVideoURLAllowedHosts, g.CodexVideoURLGroupIDs, g.CodexVideoURLTempDir)
 	downloader.SetRelay(g.VideoRelay)
 	h := &videoTasks{store: videotask.Store{Redis: db}, gateway: r, downloader: downloader,
-		enabled: gateway.IsVideoReadBridgeEnabledForAPIKey, groups: g.CodexVideoURLGroupIDs, slots: make(chan struct{}, 8)}
+		enabled: gateway.IsVideoReadBridgeEnabledForAPIKey, groups: g.CodexVideoURLGroupIDs, slots: make(chan struct{}, 8), draining: drain.Draining}
 	h.register(r, gin.HandlerFunc(auth))
 }
 
@@ -117,7 +118,7 @@ func (h *videoTasks) submit(c *gin.Context) {
 		taskError(c, 400, "invalid_idempotency_key")
 		return
 	}
-	if drain.Draining() {
+	if h.draining() {
 		taskError(c, 503, "server_draining")
 		return
 	}

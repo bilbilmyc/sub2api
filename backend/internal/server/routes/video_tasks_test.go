@@ -51,7 +51,7 @@ func taskRouter(t *testing.T, respond gin.HandlerFunc) (*gin.Engine, *miniredis.
 			respond(c)
 		}
 	})
-	h := &videoTasks{store: videotask.Store{Redis: client}, gateway: r, groups: []int64{14}, slots: make(chan struct{}, 4),
+	h := &videoTasks{store: videotask.Store{Redis: client}, gateway: r, groups: []int64{14}, slots: make(chan struct{}, 4), draining: func() bool { return false },
 		downloader: openaivideo.NewDownloader([]string{"cdn.example.org"}, []int64{14}, ""),
 		enabled:    func(context.Context, *service.APIKey) bool { return true }}
 	h.register(r, auth)
