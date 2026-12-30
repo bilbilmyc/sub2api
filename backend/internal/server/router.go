@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/custom/monitor"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/server/drain"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -133,6 +134,7 @@ func registerRoutes(
 	routes.RegisterVideoAdmin(admin, redisClient, apiKeyService, cfg.Gateway.CodexVideoURLEnabled && len(cfg.Gateway.CodexVideoURLGroupIDs) > 0 && h.OpenAIGateway != nil)
 	routes.RegisterMCPRoutes(v1, h, auditLog, stepUpAuth, settingService, panelRateLimiter, cfg.CORS.AllowedOrigins, redisClient)
 	routes.RegisterMCPOAuthRoutes(r, v1, h, redisClient)
+	monitor.Register(r, admin, redisClient, opsService, cfg.JWT.Secret)
 	routes.RegisterGatewayRoutes(r, h, apiKeyAuth, apiKeyService, subscriptionService, opsService, settingService, compositeResolver, cfg)
 	routes.RegisterPaymentRoutes(v1, h.Payment, h.PaymentWebhook, h.Admin.Payment, jwtAuth, adminAuth, auditLog, settingService, panelRateLimiter, redisClient)
 

@@ -317,6 +317,15 @@ func (t *Tracker) Billed(tokens int, cost float64) {
 // No SCAN, no task result bodies. Read a bounded index and include any
 // still-active tasks that have aged out of the latest history window.
 func (s Store) Report(ctx context.Context) (Report, error) {
+	return s.report(ctx, true)
+}
+
+// Live skips the history index for frequent dashboard refreshes.
+func (s Store) Live(ctx context.Context) (Report, error) {
+	return s.report(ctx, false)
+}
+
+func (s Store) report(ctx context.Context, history bool) (Report, error) {
 	limits, err := s.Limits(ctx)
 	if err != nil {
 		return Report{}, err
@@ -326,13 +335,20 @@ func (s Store) Report(ctx context.Context) (Report, error) {
 	p := s.Redis.Pipeline()
 	live := p.ZRangeByScore(ctx, activeKey, &redis.ZRangeBy{Min: fmt.Sprint(now.UnixMilli() + 1), Max: "+inf"})
 	pending := p.LRange(ctx, queueKey, 0, maxQueued-1)
-	recent := p.ZRevRangeByScore(ctx, indexKey, &redis.ZRangeBy{Max: "+inf", Min: fmt.Sprint(now.Add(-Lifetime).UnixMilli()), Count: HistoryLimit})
+	var recent *redis.StringSliceCmd
+	if history {
+		recent = p.ZRevRangeByScore(ctx, indexKey, &redis.ZRangeBy{Max: "+inf", Min: fmt.Sprint(now.Add(-Lifetime).UnixMilli()), Count: HistoryLimit})
+	}
 	if _, err = p.Exec(ctx); err != nil {
 		return Report{}, err
 	}
 	seen := map[string]bool{}
 	var rows []*redis.MapStringStringCmd
-	for _, id := range append(append(live.Val(), pending.Val()...), recent.Val()...) {
+	ids := append(live.Val(), pending.Val()...)
+	if recent != nil {
+		ids = append(ids, recent.Val()...)
+	}
+	for _, id := range ids {
 		if seen[id] {
 			continue
 		}

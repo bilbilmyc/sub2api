@@ -7,9 +7,11 @@ import channelMonitorV2 from './channelMonitorV2'
 import batchImage from './batchImage'
 import admin from './admin'
 import misc from './misc'
+import traffic from '@/features/traffic-monitor/en'
 import videoTasks from './videoTasks'
 
 export default {
+  traffic,
   videoTasks,
   adminAccessKeys,
   mcp,

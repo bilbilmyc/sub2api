@@ -438,6 +438,18 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/admin/traffic-monitor',
+    name: 'AdminTrafficMonitor',
+    component: () => import('@/features/traffic-monitor/TrafficMonitor.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      title: 'Traffic Monitor',
+      titleKey: 'traffic.title',
+      descriptionKey: 'traffic.subtitle'
+    }
+  },
+  {
     path: '/admin/ops',
     name: 'AdminOps',
     component: () => import('@/views/admin/ops/OpsDashboard.vue'),

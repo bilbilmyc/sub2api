@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/custom/monitor"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/videotask"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -28,6 +29,7 @@ func (h *OpenAIGatewayHandler) beginSyncVideo(c *gin.Context, key *service.APIKe
 	}
 	ctx, cancel := context.WithTimeout(lease.Context(c.Request.Context()), videotask.Timeout)
 	c.Request = c.Request.WithContext(ctx)
+	monitor.Request(c, model, c.GetBool(opsStreamKey))
 	return func() {
 		defer cancel()
 		var failure *videotask.Failure

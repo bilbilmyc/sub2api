@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/custom/monitor"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/videotask"
@@ -171,6 +172,7 @@ func (h *videoTasks) submit(c *gin.Context) {
 	}
 	task, lease, err := h.queue.Submit(ctx, owner, idem, body, info, payload)
 	if errors.Is(err, videotask.ErrQueueFull) {
+		monitor.QueueFull(c)
 		c.Header("Retry-After", "5")
 		taskError(c, 429, err.Error())
 		return

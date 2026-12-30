@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Wei-Shaw/sub2api/internal/custom/monitor"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -446,6 +447,7 @@ func setOpsRequestContext(c *gin.Context, model string, stream bool) {
 	model = strings.TrimSpace(model)
 	c.Set(opsModelKey, model)
 	c.Set(opsStreamKey, stream)
+	monitor.Request(c, model, stream)
 	if c.Request != nil && model != "" {
 		ctx := context.WithValue(c.Request.Context(), ctxkey.Model, model)
 		c.Request = c.Request.WithContext(ctx)
@@ -475,6 +477,7 @@ func setOpsSelectedAccount(c *gin.Context, accountID int64, platform ...string) 
 	service.ClearActualOpenAIUpstreamEndpoint(c)
 	service.SetOpsLocalErrorType(c, "", "")
 	c.Set(opsAccountIDKey, accountID)
+	monitor.Selected(c, accountID)
 	if c.Request != nil {
 		ctx := context.WithValue(c.Request.Context(), ctxkey.AccountID, accountID)
 		if len(platform) > 0 {
@@ -992,6 +995,7 @@ func (state *opsCaptureWriterState) captureResponseChunk(chunk []byte, status in
 	if state == nil || state.limit <= 0 || len(chunk) == 0 {
 		return
 	}
+	monitor.Output(state.ctx)
 	if status >= 400 {
 		state.appendCapturedResponse(chunk)
 		return
@@ -1205,6 +1209,7 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 				if service.IsOpsRequestScopedError(c) && status >= http.StatusInternalServerError {
 					status = http.StatusBadRequest
 				}
+				monitor.StreamFailure(c, status)
 			} else {
 				// A marked in-band error is a visible request failure even though its
 				// wire status is already 200. Otherwise retain recovered attempts as a
