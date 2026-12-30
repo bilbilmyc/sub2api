@@ -2,15 +2,19 @@ package routes
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/videorelay"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/videotask"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -24,13 +28,21 @@ import (
 const asyncVideoBody = `{"model":"test","stream":false,"tools":[{"type":"video_read","execution":"server"}],"input":[{"role":"user","content":[{"type":"input_video_reference","execution":"server","video_url":"https://cdn.example.org/clip.mp4?signature=secret"},{"type":"input_text","text":"Describe"}]}]}`
 
 func taskRouter(t *testing.T, respond gin.HandlerFunc) (*gin.Engine, *miniredis.Miniredis) {
+	return taskRouterWithRelay(t, respond, nil)
+}
+func taskRouterWithRelay(t *testing.T, respond gin.HandlerFunc, relay *videorelay.Client) (*gin.Engine, *miniredis.Miniredis) {
 	db := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: db.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
 	r := gin.New()
 	auth := func(c *gin.Context) {
 		id, group := int64(31), int64(14)
+		platform := service.PlatformOpenAI
 		switch c.GetHeader("Authorization") {
+		case "composite":
+			platform = service.PlatformComposite
+		case "anthropic":
+			platform = service.PlatformAnthropic
 		case "owner":
 		case "other":
 			id++
@@ -44,16 +56,17 @@ func taskRouter(t *testing.T, respond gin.HandlerFunc) (*gin.Engine, *miniredis.
 			c.AbortWithStatus(401)
 			return
 		}
-		c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{ID: id, UserID: 10, GroupID: &group, Group: &service.Group{ID: group, Platform: service.PlatformOpenAI}})
+		c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{ID: id, UserID: 10, GroupID: &group, Group: &service.Group{ID: group, Platform: platform}})
 	}
 	r.POST("/v1/responses", auth, func(c *gin.Context) {
 		if checkVideoTaskOwner(c) {
 			respond(c)
 		}
 	})
-	h := &videoTasks{store: videotask.Store{Redis: client}, gateway: r, groups: []int64{14}, slots: make(chan struct{}, 4), draining: func() bool { return false },
+	h := &videoTasks{store: videotask.Store{Redis: client}, gateway: r, slots: make(chan struct{}, 4), draining: func() bool { return false },
 		downloader: openaivideo.NewDownloader([]string{"cdn.example.org"}, []int64{14}, ""),
 		enabled:    func(context.Context, *service.APIKey) bool { return true }}
+	h.downloader.SetRelay(relay)
 	h.register(r, auth)
 	return r, db
 }
@@ -140,6 +153,44 @@ func TestVideoTaskAdmissionAndFailure(t *testing.T) {
 		require.Eventually(t, func() bool {
 			v := taskRequest(r, "owner", post.Header().Get("Location"), "", "").Body.String()
 			return !strings.Contains(v, "secret") && gjson.Get(v, "status").String() == "failed" && gjson.Get(v, "error.http_status").Int() == int64(code)
+		}, 3*time.Second, 10*time.Millisecond)
+	}
+}
+
+func TestVideoTaskAutomaticOpenAIGroups(t *testing.T) {
+	cfg, err := json.Marshal(map[string]any{
+		"endpoint": "https://relay.example.org/video", "hosts": []string{"demo.tos-cn-beijing.volces.com"},
+		"key": make([]byte, 32), "iam_key": []byte(strings.Repeat("x", 32)), "public_all_openai_groups": true,
+		"public_group_ids": []int64{14}, "iam_rules": []map[string]any{{"group_id": 14, "bucket": "demo"}},
+	})
+	require.NoError(t, err)
+	path := filepath.Join(t.TempDir(), "relay.json")
+	require.NoError(t, os.WriteFile(path, cfg, 0600))
+	relay, err := videorelay.Load(path)
+	require.NoError(t, err)
+	r, _ := taskRouterWithRelay(t, func(c *gin.Context) {
+		c.JSON(200, gin.H{"status": "completed", "output": []any{
+			gin.H{"type": "video_read_call", "status": "completed", "start_seconds": 0, "end_seconds": 1},
+			gin.H{"type": "message", "content": []any{gin.H{"type": "output_text", "text": "verified"}}}}})
+	}, relay)
+	for _, auth := range []string{"composite", "anthropic"} {
+		require.Equal(t, 403, taskRequest(r, auth, videoTaskPath, asyncVideoBody, "").Code)
+	}
+	private := strings.Replace(asyncVideoBody, "cdn.example.org/clip.mp4?signature=secret", "demo.tos-cn-beijing.volces.com/private.mp4", 1)
+	denied := taskRequest(r, "moved", videoTaskPath, private, "")
+	require.Equal(t, 403, denied.Code)
+	require.Equal(t, "video_iam_denied", gjson.Get(denied.Body.String(), "error.code").String())
+	for _, tc := range []struct{ auth, other, body string }{
+		{"owner", "moved", private},
+		{"moved", "owner", asyncVideoBody},
+		{"moved", "owner", strings.Replace(private, ".mp4", ".mp4?X-Tos-Signature=valid", 1)},
+	} {
+		post := taskRequest(r, tc.auth, videoTaskPath, tc.body, "")
+		require.Equal(t, 202, post.Code, post.Body.String())
+		loc := post.Header().Get("Location")
+		require.Equal(t, 404, taskRequest(r, tc.other, loc, "", "").Code)
+		require.Eventually(t, func() bool {
+			return gjson.Get(taskRequest(r, tc.auth, loc, "", "").Body.String(), "result.output_text").String() == "verified"
 		}, 3*time.Second, 10*time.Millisecond)
 	}
 }

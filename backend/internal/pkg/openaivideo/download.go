@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -45,6 +46,17 @@ func NewDownloader(hosts []string, groups []int64, dir string) *Downloader {
 
 // SetRelay is only called during handler construction.
 func (d *Downloader) SetRelay(client *videorelay.Client) { d.relay = client }
+
+// AllowsOpenAIGroup requires a group validated against the authenticated key.
+// The original explicit list remains mandatory for unsigned TOS access.
+func (d *Downloader) AllowsOpenAIGroup(id int64) bool {
+	return d != nil && id > 0 && len(d.groups) > 0 &&
+		(slices.Contains(d.groups, id) || d.relay.AllOpenAIGroups())
+}
+
+func (d *Downloader) allowsIAM(u *url.URL, id int64) bool {
+	return slices.Contains(d.groups, id) && d.relay.AllowsIAMUpload(u, id)
+}
 
 func (d *Downloader) reserve(uid int64) *DownloadError {
 	d.mu.Lock()
@@ -87,7 +99,7 @@ func (d *Downloader) Download(ctx context.Context, uid int64, input *URLInput) (
 	}
 	useRelay := d.relay.Allows(input.target)
 	if input.relayGroupID != 0 {
-		if !slices.Contains(d.groups, input.relayGroupID) || (!d.relay.AllowsIAMUpload(input.target, input.relayGroupID) && !d.relay.AllowsPublic(input.target, input.relayGroupID)) {
+		if !d.AllowsOpenAIGroup(input.relayGroupID) || (!d.allowsIAM(input.target, input.relayGroupID) && !d.relay.AllowsPublic(input.target, input.relayGroupID)) {
 			return Source{}, nil, invalidURL
 		}
 		useRelay = true

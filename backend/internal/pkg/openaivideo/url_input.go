@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -85,7 +84,7 @@ func (d *Downloader) Prepare(body []byte, groupID *int64) ([]byte, *URLInput, *D
 			if input != nil || len(part) != 3 || part["type"] != "input_video_reference" || part["execution"] != "server" {
 				return nil, nil, invalidURL
 			}
-			if d == nil || (len(d.groups) > 0 && (groupID == nil || !slices.Contains(d.groups, *groupID))) {
+			if d == nil || (len(d.groups) > 0 && (groupID == nil || !d.AllowsOpenAIGroup(*groupID))) {
 				return nil, nil, disabledURL
 			}
 			link, _ := value.(string)
@@ -109,7 +108,7 @@ func (d *Downloader) Prepare(body []byte, groupID *int64) ([]byte, *URLInput, *D
 				if d.relay == nil || !isTOS(u) || u.RawQuery != "" || u.ForceQuery {
 					return nil, nil, invalidURL
 				}
-				if groupID == nil || len(d.groups) == 0 || !d.relay.AllowsIAMUpload(u, *groupID) {
+				if groupID == nil || !d.allowsIAM(u, *groupID) {
 					return nil, nil, &DownloadError{http.StatusForbidden, "video_iam_denied", "Unsigned video access is not allowed for this group and source"}
 				}
 				input.relayGroupID = *groupID

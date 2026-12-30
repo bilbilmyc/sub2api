@@ -41,6 +41,7 @@ type Client struct {
 	iamCipher    cipher.AEAD
 	iamRules     []iamRule
 	publicGroups []int64
+	allOpenAI    bool
 	http         *http.Client
 }
 
@@ -81,6 +82,7 @@ func Load(path string) (*Client, error) {
 		IAMKey         string    `json:"iam_key"`
 		IAMRules       []iamRule `json:"iam_rules"`
 		PublicGroupIDs []int64   `json:"public_group_ids"`
+		AllOpenAI      bool      `json:"public_all_openai_groups"`
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -121,7 +123,7 @@ func Load(path string) (*Client, error) {
 	}
 	c := &Client{
 		endpoint: cfg.Endpoint, hosts: hosts, cipher: aead,
-		publicGroups: cfg.PublicGroupIDs,
+		publicGroups: cfg.PublicGroupIDs, allOpenAI: cfg.AllOpenAI,
 		http: &http.Client{
 			Timeout:       220 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -225,15 +227,16 @@ type Object struct {
 func (o *Object) Size() int64 { return o.size }
 
 type job struct {
-	PublicGroupID int64             `json:"public_group_id,omitempty"`
-	IAMGroupID    int64             `json:"iam_group_id,omitempty"`
-	Op            string            `json:"op"`
-	Expires       int64             `json:"expires"`
-	Source        string            `json:"source,omitempty"`
-	ETag          string            `json:"etag,omitempty"`
-	Size          int64             `json:"size,omitempty"`
-	Destination   string            `json:"destination,omitempty"`
-	Headers       map[string]string `json:"headers,omitempty"`
+	PublicPlatform string            `json:"public_platform,omitempty"`
+	PublicGroupID  int64             `json:"public_group_id,omitempty"`
+	IAMGroupID     int64             `json:"iam_group_id,omitempty"`
+	Op             string            `json:"op"`
+	Expires        int64             `json:"expires"`
+	Source         string            `json:"source,omitempty"`
+	ETag           string            `json:"etag,omitempty"`
+	Size           int64             `json:"size,omitempty"`
+	Destination    string            `json:"destination,omitempty"`
+	Headers        map[string]string `json:"headers,omitempty"`
 }
 
 type result struct {
@@ -254,6 +257,11 @@ type wire struct {
 // An HTTP success without a valid receipt can never authorize /uploaded.
 func (c *Client) call(ctx context.Context, j job) (result, error) {
 	var out result
+	// Only the authenticated public relay job carries this assertion. Signed
+	// TOS and IAM use their existing paths and never inherit public access.
+	if j.PublicGroupID > 0 && c.allOpenAI {
+		j.PublicPlatform = "openai"
+	}
 	j.Expires = time.Now().Add(60 * time.Second).Unix()
 	plain, err := json.Marshal(j)
 	if err != nil {

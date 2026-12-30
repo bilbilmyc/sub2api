@@ -672,6 +672,7 @@ type videoRouteHarness struct {
 }
 
 type videoRouteOptions struct {
+	urlGroups     []int64
 	relay         *videorelay.Client
 	urlHosts      []string
 	moderationSvc *service.ContentModerationService
@@ -743,6 +744,9 @@ func newVideoRouteHarness(t *testing.T, bridgeEnabled bool, groupPlatform string
 		cfg.Gateway.VideoRelay = opt.relay
 		cfg.Gateway.CodexVideoURLAllowedHosts = opt.urlHosts
 		cfg.Gateway.CodexVideoURLGroupIDs = []int64{7100}
+		if opt.urlGroups != nil {
+			cfg.Gateway.CodexVideoURLGroupIDs = opt.urlGroups
+		}
 		cfg.Gateway.CodexVideoURLTempDir = t.TempDir()
 	}
 	pricingResolver := service.NewModelPricingResolver(opt.channelSvc, billingService)

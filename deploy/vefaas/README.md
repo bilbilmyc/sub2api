@@ -60,6 +60,8 @@ work="$(mktemp -d)"
 
 ## 公网 HTTPS 整片中转
 
+如需让现有和未来 OpenAI 分组自动使用公网直链、已放行主机的签名链接和异步任务，先部署新版函数，再仅在应用的私有 JSON 设置 `"public_all_openai_groups": true`。保留原 `public_group_ids` 兼容旧客户端。带有 `public_platform` 的公网任务必须经网关认证、加密并绑定真实正整数分组 ID，不能与 IAM 一起使用。签名和 IAM 路径不发送平台声明。不要扩大 `iam_rules` 或显式分组名单。参见[分组规则](../../docs/custom-video-url.md#自动开放给-openai-分组)。
+
 如需让指定组使用普通公网视频，在应用和函数的私有配置中加入 `"public_group_ids": [42]`。换成实际允许的分组 ID，同时在网关配置相同的 URL 分组。空数组或不配置会保留原来的行为。不要把普通视频主机加入 TOS 的 `hosts`，也不需要给函数增加 IAM 权限。
 
 每一跳检查目标、解析得到的所有地址和连接对端，固定公网地址连接并按原域名验证 TLS。仅 GET，最多三次跳转，不带 Cookie、Referer、上传头或角色凭据。标准 TOS 域名不能作为普通入口或跳转目标。

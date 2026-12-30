@@ -492,7 +492,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 
 	setOpsRequestContext(c, "", false)
 	// Strip signed video URLs before audit, session hashes or upstream routing.
-	body, videoURL, urlFailure := h.videoDownloader.Prepare(body, apiKey.GroupID)
+	body, videoURL, urlFailure := h.videoDownloader.Prepare(body, apiKey.OpenAIVideoGroupID())
 	if urlFailure != nil {
 		h.errorResponse(c, urlFailure.Status, urlFailure.Code, urlFailure.Message)
 		return

@@ -601,9 +601,19 @@ def execute(job, hosts, probe_host, rules=(), context=None, public_groups=()):
         attempts += 1
         try:
             source_hosts = hosts
+            # Only authenticated gateway jobs can assert a verified platform.
+            # A platform assertion is never valid for signed TOS or IAM jobs.
+            if "public_platform" in job:
+                require(
+                    job["public_platform"] == "openai" and "public_group_id" in job
+                )
             if "public_group_id" in job:
                 gid = job["public_group_id"]
-                require(type(gid) is int and gid > 0 and gid in public_groups)
+                require(
+                    type(gid) is int
+                    and gid > 0
+                    and (gid in public_groups or job.get("public_platform") == "openai")
+                )
                 require(
                     "iam_group_id" not in job
                     and job["op"] in ("inspect", "verify", "upload")

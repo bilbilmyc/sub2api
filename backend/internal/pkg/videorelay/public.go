@@ -37,12 +37,16 @@ func PublicVideoIP(ip netip.Addr) bool {
 	return true
 }
 
+// AllOpenAIGroups enables automatic admission for verified OpenAI groups.
+// It never grants role-based access to unsigned TOS objects.
+func (c *Client) AllOpenAIGroups() bool { return c != nil && c.allOpenAI }
+
 // PublicEnabled disables any local download fallback for generic URLs.
 // TOS paths remain governed by signed host or IAM rules.
-func (c *Client) PublicEnabled() bool { return c != nil && len(c.publicGroups) > 0 }
+func (c *Client) PublicEnabled() bool { return c != nil && (c.allOpenAI || len(c.publicGroups) > 0) }
 
 func (c *Client) AllowsPublic(u *url.URL, groupID int64) bool {
-	if !c.PublicEnabled() || groupID <= 0 || !slices.Contains(c.publicGroups, groupID) ||
+	if !c.PublicEnabled() || groupID <= 0 || (!c.allOpenAI && !slices.Contains(c.publicGroups, groupID)) ||
 		u == nil || u.Scheme != "https" || u.User != nil || u.Opaque != "" || u.Fragment != "" ||
 		strings.HasSuffix(u.Host, ":") || len(u.String()) > 8192 || strings.ContainsAny(u.String(), "\\\r\n") {
 		return false

@@ -241,6 +241,15 @@ func TestPublicRelayPolicy(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, c.AllowsPublic(u, 42))
 	require.False(t, c.AllowsPublic(u, 43))
+	cfg["public_all_openai_groups"] = "true"
+	_, err = load([]int64{42})
+	require.ErrorIs(t, err, ErrConfig)
+	cfg["public_all_openai_groups"] = true
+	c, err = load([]int64{42})
+	require.NoError(t, err)
+	require.True(t, c.AllowsPublic(u, 43))
+	require.True(t, c.AllowsPublic(u, 1000001))
+	require.False(t, c.AllowsPublic(u, -1))
 	require.False(t, c.AllowsPublic(u, 0))
 	require.False(t, c.Allows(u))
 	for _, raw := range []string{"http://files.example.org/a", "https://user@foo.org/a", "https://demo.local/a", "https://foo.example.org/a#secret", "https://files.example.org:65536/a", "https://10.0.0.2/a", "https://[::1]/a", "https://169.254.169.254/a", "https://a.tos-cn-beijing.volces.com/x.mp4", "https://a.tos-cn-beijing.ivolces.com/x.mp4", "https://a.tos-cn-beijing.volces.com/x?X-Tos-Signature=bad"} {

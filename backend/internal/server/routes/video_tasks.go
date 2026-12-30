@@ -8,7 +8,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
@@ -31,21 +30,20 @@ type videoTasks struct {
 	gateway    http.Handler
 	downloader *openaivideo.Downloader
 	enabled    func(context.Context, *service.APIKey) bool
-	groups     []int64
 	slots      chan struct{}
 	draining   func() bool
 }
 
 func RegisterVideoTaskRoutes(r *gin.Engine, gateway *handler.OpenAIGatewayHandler, auth middleware.APIKeyAuthMiddleware, cfg *config.Config, db *redis.Client) {
 	g := cfg.Gateway
-	// Async access always requires an explicit group list, even for file_id.
+	// A configured base policy is required even when public access is automatic.
 	if db == nil || gateway == nil || !g.CodexVideoURLEnabled || len(g.CodexVideoURLGroupIDs) == 0 {
 		return
 	}
 	downloader := openaivideo.NewDownloader(g.CodexVideoURLAllowedHosts, g.CodexVideoURLGroupIDs, g.CodexVideoURLTempDir)
 	downloader.SetRelay(g.VideoRelay)
 	h := &videoTasks{store: videotask.Store{Redis: db}, gateway: r, downloader: downloader,
-		enabled: gateway.IsVideoReadBridgeEnabledForAPIKey, groups: g.CodexVideoURLGroupIDs, slots: make(chan struct{}, 8), draining: drain.Draining}
+		enabled: gateway.IsVideoReadBridgeEnabledForAPIKey, slots: make(chan struct{}, 8), draining: drain.Draining}
 	h.register(r, gin.HandlerFunc(auth))
 }
 
@@ -56,7 +54,7 @@ func (h *videoTasks) register(r *gin.Engine, auth gin.HandlerFunc) {
 }
 
 func videoOwner(key *service.APIKey) videotask.Owner {
-	if key == nil || key.GroupID == nil || key.Group == nil || key.Group.Platform != service.PlatformOpenAI || key.ID <= 0 || key.UserID <= 0 || *key.GroupID <= 0 || key.Group.ID != *key.GroupID {
+	if key.OpenAIVideoGroupID() == nil {
 		return videotask.Owner{}
 	}
 	return videotask.Owner{UserID: key.UserID, KeyID: key.ID, GroupID: *key.GroupID}
@@ -86,7 +84,7 @@ func taskError(c *gin.Context, status int, code string) {
 func (h *videoTasks) get(c *gin.Context) {
 	key, _ := middleware.GetAPIKeyFromContext(c)
 	owner := videoOwner(key)
-	if owner.GroupID == 0 || !slices.Contains(h.groups, owner.GroupID) {
+	if !h.downloader.AllowsOpenAIGroup(owner.GroupID) {
 		taskError(c, 404, "task_not_found")
 		return
 	}
@@ -109,7 +107,7 @@ func (h *videoTasks) submit(c *gin.Context) {
 	key, _ := middleware.GetAPIKeyFromContext(c)
 	owner := videoOwner(key)
 	ctx := c.Request.Context()
-	if owner.GroupID == 0 || !slices.Contains(h.groups, owner.GroupID) || !h.enabled(ctx, key) {
+	if !h.downloader.AllowsOpenAIGroup(owner.GroupID) || !h.enabled(ctx, key) {
 		taskError(c, 403, "video_tasks_disabled")
 		return
 	}

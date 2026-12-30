@@ -27,6 +27,16 @@ func IsWindowExpired(windowStart *time.Time, duration time.Duration) bool {
 	return windowStart == nil || time.Since(*windowStart) >= duration
 }
 
+// OpenAIVideoGroupID binds video permissions to the actual key, never a
+// client field, requested model or composite platform route.
+func (k *APIKey) OpenAIVideoGroupID() *int64 {
+	if k == nil || k.ID <= 0 || k.UserID <= 0 || k.GroupID == nil || *k.GroupID <= 0 ||
+		k.Group == nil || k.Group.Platform != PlatformOpenAI || k.Group.ID != *k.GroupID {
+		return nil
+	}
+	return k.GroupID
+}
+
 type APIKey struct {
 	ID          int64
 	UserID      int64

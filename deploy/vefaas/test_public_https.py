@@ -48,6 +48,23 @@ class PublicTest(unittest.TestCase):
             )
             dial.assert_not_called()
 
+    def test_authenticated_openai_group(self):
+        job = {**INSPECT, "public_group_id": 9999, "public_platform": "openai"}
+        with patch("index.inspect_public", return_value={"status": "ok"}) as inspect:
+            self.assertEqual(run_job(job)["status"], "ok")
+            inspect.assert_called_once()
+        with patch("public_https.connect") as dial:
+            for invalid in (
+                {**job, "public_group_id": True},
+                {**job, "public_group_id": 0},
+                {**job, "public_platform": "composite"},
+                {**job, "iam_group_id": 7},
+                {**job, "source": "https://demo.tos-cn-beijing.volces.com/a.mp4"},
+                {"op": "inspect", "source": URL, "public_platform": "openai"},
+            ):
+                self.assertEqual(run_job(invalid)["status"], "invalid_source")
+            dial.assert_not_called()
+
     def test_local_and_redirects(self):
         rejected = [
             "http://files.example.org/a",

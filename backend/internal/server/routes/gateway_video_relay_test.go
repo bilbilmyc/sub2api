@@ -28,6 +28,7 @@ type relayTransport struct {
 	t          *testing.T
 	cipher     cipher.AEAD
 	iam        bool
+	public     bool
 	operations []string
 	broken     bool
 }
@@ -47,6 +48,13 @@ func (rt *relayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	job, err := rt.cipher.Open(nil, box[:12], box[12:], []byte("sub2-video-v1"))
 	require.NoError(t, err)
 	require.Contains(t, gjson.GetBytes(job, "source").String(), "private-marker")
+	if rt.public {
+		require.Equal(t, int64(7100), gjson.GetBytes(job, "public_group_id").Int())
+		require.Equal(t, "openai", gjson.GetBytes(job, "public_platform").String())
+	} else {
+		require.False(t, gjson.GetBytes(job, "public_platform").Exists())
+		require.False(t, gjson.GetBytes(job, "public_group_id").Exists())
+	}
 	if rt.iam {
 		require.Equal(t, int64(7100), gjson.GetBytes(job, "iam_group_id").Int())
 		require.NotContains(t, gjson.GetBytes(job, "source").String(), "?")
@@ -189,6 +197,54 @@ func TestVideoRelayRoute(t *testing.T) {
 			} else {
 				require.Equal(t, 1, confirmed)
 				require.Contains(t, w.Body.String(), "Video verified on account 301")
+			}
+		})
+	}
+}
+
+func TestVideoRelayAutomaticOpenAIGroups(t *testing.T) {
+	for _, tc := range []struct {
+		name, link string
+		code       int
+		public     bool
+	}{
+		{"public", "cdn.example.org/clip.mp4?sig=private-marker", 200, true},
+		{"signed", relayBucket + "/private-marker.mp4?X-Tos-Signature=valid", 200, false},
+		{"private", relayBucket + "/private-marker.mp4", 403, false},
+		{"invalid signed", relayBucket + "/private-marker.mp4?X-Tos-Signature=", 400, false},
+		{"unknown signed", "unknown.tos-cn-beijing.volces.com/private-marker.mp4?X-Tos-Signature=valid", 400, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, iamKey := make([]byte, 32), make([]byte, 32)
+			_, _ = rand.Read(key)
+			_, _ = rand.Read(iamKey)
+			block, err := aes.NewCipher(key)
+			require.NoError(t, err)
+			aead, err := cipher.NewGCM(block)
+			require.NoError(t, err)
+			rt := &relayTransport{t: t, cipher: aead, public: tc.public}
+			// Even if the role policy is accidentally broader, the explicit
+			// gateway list must also allow the caller for unsigned access.
+			cfg, err := json.Marshal(map[string]any{
+				"endpoint": "https://relay.example.org/transfer", "hosts": []string{relayBucket},
+				"key": key, "iam_key": iamKey, "public_all_openai_groups": true,
+				"public_group_ids": []int64{14}, "iam_rules": []map[string]any{{"group_id": 7100, "bucket": "demo"}},
+			})
+			require.NoError(t, err)
+			path := filepath.Join(t.TempDir(), "relay.json")
+			require.NoError(t, os.WriteFile(path, cfg, 0600))
+			relay, err := videorelay.Load(path)
+			require.NoError(t, err)
+			relay.SetTransportForTest(rt)
+			h := newVideoRouteHarness(t, true, service.PlatformOpenAI, []service.Account{newOAuthVideoTestAccount(301, 1, nil)}, videoRouteOptions{urlGroups: []int64{14}, relay: relay})
+			w := sendVideoURL(t, h, strings.Replace(urlRequest, "cdn.example.org/demo.mp4?sig=private-marker", tc.link, 1))
+			require.Equal(t, tc.code, w.Code, w.Body.String())
+			if tc.code == 200 {
+				require.Equal(t, []string{"inspect", "upload"}, rt.operations)
+				require.Contains(t, w.Body.String(), "Video verified on account 301")
+			} else {
+				require.Empty(t, rt.operations)
+				require.Empty(t, h.upstream.snapshot())
 			}
 		})
 	}
