@@ -146,10 +146,8 @@
                 class="rounded border border-gray-200 px-2 py-1.5 dark:border-dark-700"
                 @click="refresh(h.id)"
               >
-                {{ stamp(h.started) }} · #{{ h.accounts[0] }} {{ h.correct[0] }} / {{ h.valid }}　#{{
-                  h.accounts[1]
-                }}
-                {{ h.correct[1] }} / {{ h.valid }}
+                {{ stamp(h.started) }} · #{{ h.accounts[0] }} {{ h.correct[0] }} / {{ h.valid }} ·
+                #{{ h.accounts[1] }} {{ h.correct[1] }} / {{ h.valid }}
               </button>
             </div>
           </div>
