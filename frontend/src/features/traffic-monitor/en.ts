@@ -1,4 +1,7 @@
+import assess from './quality/en'
+
 export default {
+  assess,
   title: 'Traffic monitor',
   subtitle: 'Live requests, account quality and reseller activity',
   requests: 'Requests',

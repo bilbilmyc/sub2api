@@ -1,7 +1,7 @@
 <template>
   <AppLayout>
     <section class="traffic space-y-4" :aria-label="v('title')">
-      <div class="flex flex-wrap items-center justify-between gap-3">
+      <div v-if="tab !== 'assess.quality'" class="flex flex-wrap items-center justify-between gap-3">
         <div v-if="tab === 'alerts'" class="text-sm font-medium">
           {{ v('site') }} · {{ t('traffic.minutes', { n: 5 }) }}
         </div>
@@ -35,7 +35,10 @@
         {{ data.dropped ? t('traffic.dropped', { n: data.dropped }) : '' }}
       </p>
       <p v-if="loading && !data" class="py-10 text-center muted">{{ v('loading') }}</p>
-      <div v-if="s && tab !== 'alerts'" class="card grid gap-5 p-5 lg:grid-cols-[minmax(265px,1fr)_1.75fr]">
+      <div
+        v-if="s && tab !== 'alerts' && tab !== 'assess.quality'"
+        class="card grid gap-5 p-5 lg:grid-cols-[minmax(265px,1fr)_1.75fr]"
+      >
         <div>
           <div class="flex items-baseline justify-between">
             <span class="muted">{{ v('total') }}</span>
@@ -94,7 +97,13 @@
             >
           </button>
         </nav>
-        <AlertPanel v-if="tab === 'alerts'" :snapshot="alerts" :error="alertError" @reload="refreshAlerts" />
+        <QualityPanel v-if="tab === 'assess.quality'" :initial="testID" :accounts="availability?.account" />
+        <AlertPanel
+          v-else-if="tab === 'alerts'"
+          :snapshot="alerts"
+          :error="alertError"
+          @reload="refreshAlerts"
+        />
         <template v-else-if="data">
           <div class="flex flex-wrap items-center justify-between gap-3 p-4">
             <div v-if="tab === 'requests'" class="flex flex-wrap items-center gap-3">
@@ -210,6 +219,13 @@
                   <td>
                     <strong>{{ accountName(id) }}</strong>
                     <div class="muted">#{{ id }}</div>
+                    <button
+                      v-if="availability?.account[id]?.platform === 'openai'"
+                      class="link text-xs"
+                      @click="compareAccount(id)"
+                    >
+                      {{ v('assess.compare') }}
+                    </button>
                   </td>
                   <td>
                     <span class="status" :class="availability?.account[id]?.is_available ? 'good' : 'warn'">{{
@@ -343,10 +359,12 @@ import { getGroupStats } from '@/api/admin/dashboard'
 import type { GroupStat } from '@/types'
 import { getReport, getAlerts, rate, duration, clock, type Row, type Report, type Alerts } from './api'
 import AlertPanel from './AlertPanel.vue'
+import QualityPanel from './quality/QualityPanel.vue'
 
 const { t, te } = useI18n()
 const v = (k: string) => t('traffic.' + k)
-const tabs = ['requests', 'accounts', 'groups', 'alerts'] as const
+const testID = ref(0)
+const tabs = ['requests', 'accounts', 'groups', 'alerts', 'assess.quality'] as const
 const modes = ['live', 'recent'] as const
 const tab = ref<(typeof tabs)[number]>('requests')
 const mode = ref<(typeof modes)[number]>('live')
@@ -473,6 +491,10 @@ const total = computed(() =>
       : requests.value.length
 )
 const slice = <T,>(list: T[]) => list.slice((page.value - 1) * size.value, page.value * size.value)
+function compareAccount(id: number) {
+  testID.value = id
+  tab.value = 'assess.quality'
+}
 function focus(id: number) {
   group.value = id
   mode.value = 'live'
@@ -557,7 +579,7 @@ let timer: ReturnType<typeof setInterval>
 onMounted(() => {
   void refresh(true)
   timer = setInterval(() => {
-    if (auto.value && !document.hidden) void refresh()
+    if (tab.value !== 'assess.quality' && auto.value && !document.hidden) void refresh()
   }, 3000)
 })
 onUnmounted(() => clearInterval(timer))

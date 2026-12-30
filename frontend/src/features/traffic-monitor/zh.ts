@@ -1,4 +1,7 @@
+import assess from './quality/zh'
+
 export default {
+  assess,
   title: '业务监控',
   subtitle: '实时请求、账号质量与渠道商运行情况',
   requests: '实时请求',
