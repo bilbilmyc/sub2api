@@ -1,0 +1,38 @@
+name: Prepare upstream PR
+on:
+  workflow_call:
+    inputs:
+      check_only:
+        required: true
+        type: boolean
+permissions: {}
+jobs:
+  prepare:
+    if: github.repository == 'bilbilmyc/sub2api'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      sha: ${{ steps.prepare.outputs.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: custom
+          fetch-depth: 0
+      - name: Check the latest stable release and open a PR
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK_ONLY: ${{ inputs.check_only }}
+        run: python3 .github/upstream/sync.py
+  # GITHUB_TOKEN 创建的 PR 可能需要人工批准常规工作流。此处直接验证候选提交。
+  tests:
+    needs: prepare
+    if: needs.prepare.outputs.sha != ''
+    permissions:
+      contents: read
+    uses: bilbilmyc/sub2api/.github/workflows/backend-ci.yml@custom
+    with:
+      candidate: ${{ needs.prepare.outputs.sha }}
