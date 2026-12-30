@@ -82,6 +82,8 @@ describe('video task operations', () => {
       expect(w.findAll('tbody tr')).toHaveLength(1)
       await w.get('tbody tr td button').trigger('click')
       expect(w.text()).toContain('504 upstream_timeout')
+      expect(w.text()).toContain('此任务未记录可展示的原始报错')
+      expect(w.find('details').exists()).toBe(false)
       await w
         .findAll('button')
         .find((b) => b.text() === '调整此 Key 并发')!
@@ -126,6 +128,10 @@ describe('video task operations', () => {
       ...snapshot,
       tasks: [{
         ...snapshot.tasks[0], stage: 'sampling', error: 'video_frame_read_failed', http_status: 502,
+        error_detail: {
+          account_id: 101, upstream_http: 503, request_id: 'req-example', source: 'upstream',
+          raw: 'Video decoder failed [redacted]'
+        },
         sampling: {
           start_seconds: 0.4, end_seconds: 0.8, requested_fps: 60, fps: 30,
           planned: 12, count: 0, total: 12, batch: 2
@@ -142,6 +148,32 @@ describe('video task operations', () => {
       expect(w.text()).toContain('60 / 30 FPS')
       expect(w.text()).toContain('0 / 12')
       expect(w.text()).toContain('12 / 2')
+      expect(w.text()).toContain('第 2 批抽帧失败')
+      expect(w.text()).toContain('上游账号 #101')
+      expect(w.text()).toContain('上游 HTTP 503')
+      expect(w.get('summary').text()).toContain('原始报错（已脱敏）')
+      expect(w.get('details').attributes('open')).toBeUndefined()
+      expect(w.get('pre').text()).toBe('Video decoder failed [redacted]')
+      const writeText = vi.fn().mockResolvedValue(undefined)
+      vi.stubGlobal('navigator', { clipboard: { writeText } })
+      await w.get('button[aria-label="复制 Request ID"]').trigger('click')
+      expect(writeText).toHaveBeenCalledWith('req-example')
+    } finally {
+      vi.unstubAllGlobals()
+      w.unmount()
+    }
+  })
+  it('keeps the completed dialog free of failure diagnostics', async () => {
+    vi.mocked(report).mockResolvedValue({
+      ...snapshot,
+      tasks: [{ ...snapshot.tasks[0], status: 'completed', error_detail: { raw: 'stale' } }]
+    })
+    const w = page()
+    try {
+      await flushPromises()
+      await w.get('tbody tr td button').trigger('click')
+      expect(w.text()).not.toContain('失败原因')
+      expect(w.find('details').exists()).toBe(false)
     } finally {
       w.unmount()
     }

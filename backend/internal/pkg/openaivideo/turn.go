@@ -296,6 +296,9 @@ func (t *Turn) Prepare(ctx context.Context, finalPayload []byte) error {
 	if t.ref == "" {
 		ref, err := t.viewer.Upload(ctx, RequestSource(ctx), model.String())
 		if err != nil || ref == "" {
+			if err != nil {
+				videotask.GatewayFailure(ctx, err.Error())
+			}
 			return VideoFailure(ctx, err)
 		}
 		t.ref = ref
@@ -389,6 +392,7 @@ func Run(ctx context.Context, body []byte, v Viewer, infer func([]byte, *Turn) (
 			_ = workingLease.SetTurnPayloadBytes(0)
 		}
 		if errInfer != nil {
+			videotask.GatewayFailure(ctx, errInfer.Error())
 			if turn.Uploaded() {
 				return nil, videoFailure(ctx, errInfer, "video_inference_failed")
 			}
@@ -401,6 +405,9 @@ func Run(ctx context.Context, body []byte, v Viewer, infer func([]byte, *Turn) (
 		accumulateUsageLeaves("", result.Get("usage"), totals, 0)
 		turnStatus := strings.ToLower(strings.TrimSpace(result.Get("status").String()))
 		if !result.IsObject() || result.Get("error").IsObject() || turnStatus == "failed" || turnStatus == "cancelled" || turnStatus == "canceled" || !result.Get("output").IsArray() {
+			if result.Get("error").IsObject() {
+				videotask.UpstreamFailure(ctx, 0, response)
+			}
 			return nil, NewModelResponseError()
 		}
 

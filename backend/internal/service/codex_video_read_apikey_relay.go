@@ -16,6 +16,7 @@ import (
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/videotask"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -263,6 +264,7 @@ func (s *OpenAIGatewayService) uploadOpenAIAPIKeyVideoFile(
 
 	if resp.StatusCode >= http.StatusBadRequest {
 		errBody := s.redactAgentIdentitySensitiveBody(uploadCtx, account, respBody)
+		videotask.UpstreamFailure(uploadCtx, resp.StatusCode, errBody)
 		if hit, code, cyberMsg := detectOpenAICyberPolicy(errBody); hit {
 			MarkOpsCyberPolicy(c, CyberPolicyMark{
 				Code:           code,
@@ -657,6 +659,7 @@ func (s *OpenAIGatewayService) forwardOpenAIAPIKeyVideoRead(
 	if resp.StatusCode >= http.StatusBadRequest {
 		errBody := s.readUpstreamErrorBody(resp)
 		errBody = s.redactAgentIdentitySensitiveBody(turnReqCtx, account, errBody)
+		videotask.UpstreamFailure(turnReqCtx, resp.StatusCode, errBody)
 		if hit, code, cyberMsg := detectOpenAICyberPolicy(errBody); hit {
 			MarkOpsCyberPolicy(c, CyberPolicyMark{
 				Code:           code,

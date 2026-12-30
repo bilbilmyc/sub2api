@@ -133,12 +133,19 @@ func (s *sampler) sample(ctx context.Context, v Viewer, ref string, start, end, 
 
 func samplingFailure(ctx context.Context, err error) error {
 	if errors.Is(err, ErrNoVideoFrames) {
+		videotask.ToolFailure(ctx, err.Error())
 		return postUploadFailure("video_no_frames")
 	}
 	// The raw MCP HTTP error can contain the provider's response body.
 	// Preserve its status and discard the body before logging or publishing.
 	if httpErr, ok := errors.AsType[mcpHTTPStatusError](err); ok {
+		videotask.UpstreamFailure(ctx, httpErr.code, []byte(httpErr.body))
 		return NewPostUploadStatusError(httpErr.code)
+	}
+	if status, ok := errors.AsType[UpstreamStatusError](err); ok && status.diagnostic == "" {
+		videotask.UpstreamFailure(ctx, status.StatusCode(), status.ResponseBody())
+	} else {
+		videotask.ToolFailure(ctx, err.Error())
 	}
 	return videoFailure(ctx, err, "video_frame_read_failed")
 }

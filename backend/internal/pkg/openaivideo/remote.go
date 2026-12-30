@@ -448,10 +448,12 @@ func (r Remote) postBackendJSON(opCtx, parentCtx context.Context, target string,
 	defer closeBody(resp)
 	// A file-size rejection should not trigger retries on another account.
 	if resp.StatusCode == http.StatusRequestEntityTooLarge {
+		videotask.UpstreamFailure(parentCtx, resp.StatusCode, nil)
 		return nil, NewPostUploadStatusError(resp.StatusCode)
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusTooManyRequests {
 		rawBody, _ := readLimited(resp.Body, maxErrorBodyBytes)
+		videotask.UpstreamFailure(parentCtx, resp.StatusCode, rawBody)
 		if target == filesURL {
 			return nil, NewPreUploadStatusError(resp.StatusCode, resp.Header, rawBody)
 		}
@@ -468,6 +470,7 @@ func (r Remote) postBackendJSON(opCtx, parentCtx context.Context, target string,
 		return nil, fmt.Errorf("openaivideo: read %s response: %w", target, err)
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode > 299 {
+		videotask.UpstreamFailure(parentCtx, resp.StatusCode, payload)
 		return nil, fmt.Errorf("openaivideo: request %s failed with status %d: %s", target, resp.StatusCode, errorBody(payload))
 	}
 	return payload, nil
@@ -597,6 +600,9 @@ func putBlob(ctx context.Context, do HTTPDoFunc, target *url.URL, uploadHeaders 
 				failure = fmt.Errorf("openaivideo: blob upload to %s failed with status %d (azure_client_request_id=%s, azure_request_id=%s, azure_error_code=%s)",
 					host, resp.StatusCode, requestID, headerOr(resp.Header, "x-ms-request-id"), headerOr(resp.Header, "x-ms-error-code"))
 				retryable = isRetryableBlobStatus(resp.StatusCode)
+				if !retryable || attempt >= maxBlobAttempts || uploadCtx.Err() != nil {
+					videotask.UpstreamFailure(ctx, resp.StatusCode, nil)
+				}
 				serverDelay, hasDelay = blobRetryAfter(resp.Header)
 			}
 		}

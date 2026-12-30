@@ -186,19 +186,53 @@
             <Icon name="copy" size="sm" />
           </button>
         </div>
+        <section
+          v-if="selected.status === 'failed'"
+          class="space-y-2 rounded-lg border-l-4 border-rose-400 bg-rose-50 p-3 text-sm text-rose-900 dark:bg-rose-950/50 dark:text-rose-200"
+        >
+          <h3 class="font-semibold">{{ v('reason') }} · {{ v(selected.error_detail?.reason || selected.error || 'unknown') }}</h3>
+          <div class="break-all font-mono text-xs">
+            <span v-if="selected.http_status">HTTP {{ selected.http_status }}</span> {{ selected.error }}
+          </div>
+          <div class="flex flex-wrap gap-x-4 gap-y-1 text-xs">
+            <span>{{ v('failureStage') }} · {{ v(selected.stage || 'unknown') }}</span>
+            <span v-if="selected.stage === 'sampling' && selected.sampling">
+              {{ v('failedBatch', { batch: String(selected.sampling.batch) }) }}
+            </span>
+            <span v-if="selected.error_detail?.account_id">
+              {{ v('upstreamAccount') }} #{{ selected.error_detail.account_id }}
+            </span>
+            <span v-if="selected.error_detail?.upstream_http">
+              {{ v('upstreamStatus') }} {{ selected.error_detail.upstream_http }}
+            </span>
+          </div>
+          <div v-if="selected.error_detail?.request_id" class="flex items-center gap-2 text-xs">
+            <span class="shrink-0">Request ID</span>
+            <code class="min-w-0 break-all">{{ selected.error_detail.request_id }}</code>
+            <button
+              class="shrink-0 p-1 hover:opacity-70"
+              :title="v('copyRequest')"
+              :aria-label="v('copyRequest')"
+              @click="copy(selected.error_detail.request_id)"
+            >
+              <Icon name="copy" size="sm" />
+            </button>
+          </div>
+          <details v-if="selected.error_detail?.raw" :key="selected.task_id" class="text-xs">
+            <summary class="cursor-pointer py-1 font-medium">
+              {{ v('rawError') }}
+              <span v-if="selected.error_detail.source"> · {{ v(selected.error_detail.source) }}</span>
+            </summary>
+            <pre class="mt-1 whitespace-pre-wrap break-words rounded bg-white/70 p-2 leading-5 dark:bg-dark-900">{{ selected.error_detail.raw }}</pre>
+          </details>
+          <p v-else class="text-xs">{{ v('rawUnavailable') }}</p>
+        </section>
         <dl class="grid grid-cols-2 gap-4 text-sm">
           <div v-for="[label, value] in details(selected)" :key="label">
             <dt class="label-sm">{{ label }}</dt>
             <dd class="mt-1 break-words font-medium">{{ value }}</dd>
           </div>
         </dl>
-        <div
-          v-if="selected.error"
-          class="rounded-lg bg-rose-50 p-3 text-sm text-rose-700 dark:bg-rose-950/50 dark:text-rose-300"
-        >
-          {{ v('reason') }} · {{ v(selected.error) }}
-          <div class="mt-1 font-mono text-xs">{{ selected.http_status }} {{ selected.error }}</div>
-        </div>
         <div class="flex flex-wrap gap-2">
           <button class="btn btn-secondary btn-sm" @click="edit('groups', selected.group_id)">
             {{ v('limitGroup') }}
@@ -339,7 +373,7 @@ const details = (r: VideoTask) => [
   ['Key ID', String(r.key_id)],
   [v('model'), r.model || '—'],
   [v('sourceLabel'), v(r.source) + ' · ' + v(r.mode)],
-  [v('stage'), v(r.stage)],
+  ...(r.status === 'failed' ? [] : [[v('stage'), v(r.stage)]]),
   ...samplingDetails(r.sampling),
   ...(r.running_ms || r.status === 'queued' || r.stage === 'queued'
     ? [[v('waitTime'), duration((r.running_ms || r.finished_ms || data.value!.now_ms) - r.started_ms)]]

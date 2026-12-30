@@ -59,23 +59,24 @@ type Sampling struct {
 }
 
 type Entry struct {
-	Sampling *Sampling `json:"sampling,omitempty"`
-	ID       string    `json:"task_id"`
-	GroupID  int64     `json:"group_id"`
-	KeyID    int64     `json:"key_id"`
-	Mode     string    `json:"mode"`
-	Model    string    `json:"model"`
-	Source   string    `json:"source"`
-	Status   string    `json:"status"`
-	Stage    string    `json:"stage"`
-	Bytes    int64     `json:"bytes"`
-	Tokens   int64     `json:"tokens"`
-	Cost     *float64  `json:"cost"`
-	Started  int64     `json:"started_ms"`
-	Running  int64     `json:"running_ms,omitempty"`
-	Finished int64     `json:"finished_ms,omitempty"`
-	Error    string    `json:"error,omitempty"`
-	HTTP     int64     `json:"http_status,omitempty"`
+	ErrorDetail *ErrorDetail `json:"error_detail,omitempty"`
+	Sampling    *Sampling    `json:"sampling,omitempty"`
+	ID          string       `json:"task_id"`
+	GroupID     int64        `json:"group_id"`
+	KeyID       int64        `json:"key_id"`
+	Mode        string       `json:"mode"`
+	Model       string       `json:"model"`
+	Source      string       `json:"source"`
+	Status      string       `json:"status"`
+	Stage       string       `json:"stage"`
+	Bytes       int64        `json:"bytes"`
+	Tokens      int64        `json:"tokens"`
+	Cost        *float64     `json:"cost"`
+	Started     int64        `json:"started_ms"`
+	Running     int64        `json:"running_ms,omitempty"`
+	Finished    int64        `json:"finished_ms,omitempty"`
+	Error       string       `json:"error,omitempty"`
+	HTTP        int64        `json:"http_status,omitempty"`
 }
 type Report struct {
 	Limits Limits  `json:"limits"`
@@ -242,6 +243,7 @@ func (l *Lease) admit(ctx context.Context, owner Owner, info Info, now time.Time
 // Tracker is internal request context only. It carries neither the video URL
 // nor credentials and can outlive inference while the normal billing worker runs.
 type Tracker struct {
+	trace     errorTrace
 	diagnosis atomic.Pointer[Failure]
 	store     Store
 	token     string
@@ -255,7 +257,11 @@ func TaskID(ctx context.Context) string {
 }
 
 func (l *Lease) Context(ctx context.Context) context.Context {
-	return context.WithValue(context.WithValue(ctx, taskIDKey{}, l.record.ID), trackerKey{}, l.tracker)
+	ctx = context.WithValue(context.WithValue(ctx, taskIDKey{}, l.record.ID), trackerKey{}, l.tracker)
+	if l.sync {
+		BeginAttempt(ctx, 0)
+	}
+	return ctx
 }
 func Tracking(ctx context.Context) *Tracker {
 	if ctx == nil {
@@ -349,6 +355,12 @@ func (s Store) Report(ctx context.Context) (Report, error) {
 			Model: m["model"], Source: m["source"], Status: m["status"], Stage: m["stage"],
 			Bytes: value("bytes"), Tokens: value("tokens"), Started: value("started_ms"), Running: value("running_ms"), Finished: value("finished_ms"),
 			Error: m["error"], HTTP: value("http_status")}
+		if raw := m["error_detail"]; item.Status == Failed && raw != "" {
+			var detail ErrorDetail
+			if json.Unmarshal([]byte(raw), &detail) == nil {
+				item.ErrorDetail = &detail
+			}
+		}
 		if raw := m["sampling"]; raw != "" {
 			var sample Sampling
 			if json.Unmarshal([]byte(raw), &sample) == nil {

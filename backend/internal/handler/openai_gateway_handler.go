@@ -437,6 +437,9 @@ func NewOpenAIGatewayHandler(
 // Responses handles OpenAI Responses API endpoint
 // POST /openai/v1/responses
 func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
+	if c.Request != nil {
+		videotask.BeginAttempt(c.Request.Context(), 0)
+	}
 	// 局部兜底：确保该 handler 内部任何 panic 都不会击穿到进程级。
 	streamStarted := false
 	defer h.recoverResponsesPanic(c, &streamStarted)
@@ -1039,6 +1042,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 		reqLog.Debug("openai.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		setOpsSelectedAccount(c, account.ID, account.Platform)
+		if videoRead {
+			videotask.BeginAttempt(c.Request.Context(), account.ID)
+		}
 
 		// composite 账号池请求的组 effort 策略在账号选定后按账号平台补齐；
 		// 放在槽位获取前，deny/over-limit 可直接终止而不占槽。canonical
@@ -4892,6 +4898,9 @@ func openAIFirstOutputFailoverExhausted(cfg *config.Config, failoverErr *service
 
 // errorResponse returns OpenAI API format error response
 func (h *OpenAIGatewayHandler) errorResponse(c *gin.Context, status int, errType, message string) {
+	if c.Request != nil {
+		videotask.GatewayFailure(c.Request.Context(), message)
+	}
 	// body-signal compact 心跳可能已把响应头提交为 200：JSON 错误体会与已
 	// 提交的 SSE 流交错，必须降级为 response.failed 终止事件（#3887）。
 	if service.StopOpenAICompactSSEKeepaliveCommitted(c) {

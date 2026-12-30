@@ -165,6 +165,7 @@ end
 redis.call('ZREM',KEYS[2],ARGV[3])
 if redis.call('HGET',KEYS[3],'status')=='processing' then
     redis.call('HSET',KEYS[3],'status',ARGV[5],'finished_ms',ARGV[6],'error',ARGV[7],'http_status',ARGV[8])
+    if ARGV[5]=='failed' and ARGV[10]~='' then redis.call('HSET',KEYS[3],'error_detail',ARGV[10]) end
     if tonumber(ARGV[9])>0 then redis.call('HSETNX',KEYS[3],'tokens',ARGV[9]) end
 end
 return 1`)
@@ -187,13 +188,15 @@ func (l *Lease) Finish(ctx context.Context, result *Result, failure *Failure) er
 		return err
 	}
 	code, httpStatus, tokens := "", 200, int64(0)
+	adminDetail := ""
 	if failure != nil {
 		code, httpStatus = failure.Code, failure.HTTPStatus
+		adminDetail = l.tracker.adminError()
 	}
 	if result != nil {
 		tokens = result.Usage.Total
 	}
-	ok, err := publish.Run(ctx, l.store.Redis, []string{l.key, activeKey, detailPrefix + l.tracker.token}, l.initial, raw, l.tracker.token, l.sync, r.Status, finished.UnixMilli(), code, httpStatus, tokens).Int()
+	ok, err := publish.Run(ctx, l.store.Redis, []string{l.key, activeKey, detailPrefix + l.tracker.token}, l.initial, raw, l.tracker.token, l.sync, r.Status, finished.UnixMilli(), code, httpStatus, tokens, adminDetail).Int()
 	if err != nil {
 		return err
 	}

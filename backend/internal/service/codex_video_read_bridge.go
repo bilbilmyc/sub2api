@@ -1152,6 +1152,7 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 		if resp.StatusCode >= http.StatusBadRequest {
 			errBody := s.readUpstreamErrorBody(resp)
 			errBody = s.redactAgentIdentitySensitiveBody(turnReqCtx, account, errBody)
+			videotask.UpstreamFailure(turnReqCtx, resp.StatusCode, errBody)
 			if hit, code, cyberMsg := detectOpenAICyberPolicy(errBody); hit {
 				MarkOpsCyberPolicy(c, CyberPolicyMark{
 					Code:           code,
@@ -1948,6 +1949,9 @@ func (s *OpenAIGatewayService) extractOpenAIVideoTurnResponseJSON(
 		}
 		terminalType, terminalPayload, terminalOK := extractOpenAISSETerminalEvent(bodyText)
 		if terminalOK && (terminalType == "response.failed" || terminalType == "error") {
+			if c != nil && c.Request != nil {
+				videotask.UpstreamFailure(c.Request.Context(), 0, terminalPayload)
+			}
 			failedUsage, hasFailedUsage := extractOpenAIUsageFromJSONBytes(terminalPayload)
 			if (!hasFailedUsage || !openAIUsageHasBillableTokens(failedUsage)) && hasSSEUsage {
 				failedUsage = sseUsage
@@ -2065,6 +2069,9 @@ func (s *OpenAIGatewayService) writeOpenAIVideoLocalError(
 	cause error,
 ) error {
 	if c != nil && c.Writer != nil && !c.Writer.Written() {
+		if c.Request != nil {
+			videotask.GatewayFailure(c.Request.Context(), message)
+		}
 		payload := gin.H{"type": errType, "message": message}
 		if code := openaivideo.FailureCode(cause); code != "" {
 			payload["code"] = code

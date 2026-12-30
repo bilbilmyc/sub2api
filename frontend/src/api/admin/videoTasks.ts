@@ -29,6 +29,14 @@ export interface VideoTask {
   bytes: number
   http_status?: number
   error?: string
+  error_detail?: {
+    reason?: string
+    request_id?: string
+    account_id?: number
+    upstream_http?: number
+    source?: 'upstream' | 'tool' | 'gateway'
+    raw?: string
+  }
 }
 export interface VideoReport {
   now_ms: number

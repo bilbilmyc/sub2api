@@ -33,7 +33,12 @@ func TestVideoTaskOAuthBatchesAndFailures(t *testing.T) {
 			t.Cleanup(func() { _ = client.Close() })
 			store := videotask.Store{Redis: client}
 			h.handler.SetVideoTaskStore(store)
-			tasks := &videoTasks{store: store, gateway: h.router, draining: func() bool { return false },
+			tasks := &videoTasks{store: store, gateway: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				c, _ := gin.CreateTestContext(w)
+				c.Request = r
+				middleware.RequestLogger()(c)
+				h.router.ServeHTTP(w, c.Request)
+			}), draining: func() bool { return false },
 				downloader: openaivideo.NewDownloader(nil, []int64{7100}, ""),
 				enabled:    func(context.Context, *service.APIKey) bool { return true }}
 			q, err := videotask.NewQueue(store, strings.Repeat("x", 32))
@@ -56,7 +61,7 @@ func TestVideoTaskOAuthBatchesAndFailures(t *testing.T) {
 				case failure == "video_no_frames":
 					return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":{"isError":false,"content":[{"type":"text","text":"secret sample error"}]}}`))}
 				case failure == "video_upstream_error":
-					return &http.Response{StatusCode: 502, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("secret sample error"))}
+					return &http.Response{StatusCode: 502, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"Video decoder failed https://test.invalid/private?sig=secret"}}`))}
 				}
 				return nil
 			}
@@ -78,8 +83,18 @@ func TestVideoTaskOAuthBatchesAndFailures(t *testing.T) {
 			require.Equal(t, failure, gjson.Get(result, "error.code").String(), result)
 			if failure != "" {
 				require.Equal(t, int64(502), row.HTTP)
+				require.NotNil(t, row.ErrorDetail)
+				require.Equal(t, int64(101), row.ErrorDetail.AccountID)
+				require.NotEmpty(t, row.ErrorDetail.RequestID)
+				require.NotContains(t, result, "error_detail")
+				if failure == "video_upstream_error" {
+					require.Equal(t, 502, row.ErrorDetail.UpstreamHTTP)
+					require.Equal(t, "Video decoder failed [redacted]", row.ErrorDetail.Raw)
+					require.NotContains(t, result, "decoder")
+				}
 				return
 			}
+			require.Nil(t, row.ErrorDetail)
 			require.Equal(t, "completed", row.Status)
 			require.NotNil(t, row.Sampling)
 			require.Equal(t, 5, row.Sampling.Total)
