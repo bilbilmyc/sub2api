@@ -241,6 +241,9 @@ func RegisterGatewayRoutes(
 		gateway.DELETE("/files/:file_id", h.OpenAIGateway.DeleteVideoFile)
 		// OpenAI Responses API: auto-route based on group platform
 		gateway.POST("/responses", func(c *gin.Context) {
+			if !checkVideoTaskOwner(c) {
+				return
+			}
 			dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.Responses, h.Gateway.Responses)
 		})
 		gateway.POST("/responses/*subpath", guardResponsesSubpath(func(c *gin.Context) {

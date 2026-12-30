@@ -319,6 +319,7 @@ func shutdownServer(server *http.Server, cfg config.ServerConfig, sig graceful.S
 		if err := server.Shutdown(ctx); err != nil {
 			log.Printf("Server forced to shutdown: %v", err)
 		}
+		drain.WaitVideoTasks(ctx)
 		// Wait for tracked gateway WebSockets when graceful drain or extended timeout is configured.
 		if drainDelay > 0 || cfg.ShutdownTimeoutSeconds > 5 {
 			if open := drain.WaitWebSocketSessions(ctx); open > 0 {
@@ -366,6 +367,7 @@ func shutdownServer(server *http.Server, cfg config.ServerConfig, sig graceful.S
 	if err := server.Shutdown(ctx); err != nil {
 		log.Printf("Retiring worker forced to close HTTP connections: %v", err)
 	}
+	drain.WaitVideoTasks(ctx)
 	if open := drain.WaitWebSocketSessions(ctx); open > 0 {
 		log.Printf("Retiring worker drain timeout reached with %d WebSocket sessions still open", open)
 	}

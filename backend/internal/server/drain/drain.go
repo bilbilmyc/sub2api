@@ -90,3 +90,26 @@ func isWebSocketUpgrade(r *http.Request) bool {
 	}
 	return false
 }
+
+// Video tasks outlive the HTTP request that accepted them.
+var videoTasks atomic.Int64
+
+func TrackVideoTask() func() {
+	videoTasks.Add(1)
+	return func() { videoTasks.Add(-1) }
+}
+
+func WaitVideoTasks(ctx context.Context) {
+	if videoTasks.Load() == 0 {
+		return
+	}
+	ticker := time.NewTicker(waitPollInterval)
+	defer ticker.Stop()
+	for videoTasks.Load() > 0 {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}

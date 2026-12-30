@@ -10,6 +10,26 @@
 | 已配置的 TOS 签名链接 | TOS → veFaaS → OpenAI 文件存储，仅直连 OpenAI OAuth | 256 MiB |
 | 已授权分组的 TOS 无签名链接 | veFaaS 用函数角色读取私有对象，再复用相同上传流程 | 256 MiB |
 
+## 异步视频理解
+
+走 CDN 或预计耗时较长时，使用以下两步。同步接口 `POST /v1/responses` 仍可用。
+
+1. 将与同步接口相同的单视频 JSON 提交到 `POST /v1/video/tasks`，保持 `stream: false` 和服务端 `video_read`。接受同组的 `video_url` 或本实例暂存的 `file_id`。不要加 `background: true`。返回 HTTP 202，包含 `task_id`、`status`、`poll_url` 和 Unix 秒时间戳 `expires_at`。
+2. 使用同一 API Key 每 5 秒查询一次 `GET /v1/video/tasks/{task_id}`。处理时状态为 `processing`，完成后读取 `result.output_text`、`result.video_reads`（起止秒数）和 `result.usage`。失败时状态为 `failed`，检查 `error.code` 和 `error.http_status`。HTTP 200 仅表示查询成功。不存在、过期或无权查看的任务返回 404。
+
+```sh
+# request.json 使用下方同步请求的正文。每次新任务生成一个 ID，网络重试沿用相同 ID 和原始正文。
+request_id=$(uuidgen)
+curl -fsS "$BASE_URL/v1/video/tasks" -H "Authorization: Bearer $SUB2_KEY" \
+  -H "Idempotency-Key: $request_id" -H 'Content-Type: application/json' --data-binary @request.json
+# TASK_ID 填上一步的 task_id
+curl -fsS "$BASE_URL/v1/video/tasks/$TASK_ID" -H "Authorization: Bearer $SUB2_KEY"
+```
+
+仅在 URL 功能开启、明确填写 OpenAI 分组 ID 并接入 Redis 时注册接口。按用户、Key 和分组隔离。结果从提交起保留 24 小时。同一 `Idempotency-Key`（最长 128 字节）和相同正文在记录有效期内复用任务，正文不同返回 409。不带此请求头会创建新任务。查询不重复推理，异步处理沿用同步计费。失败也可能产生部分用量。
+
+每实例最多同时执行 8 个任务，仍受原有账号、用户和下载并发限制。单次执行预算 15 分钟，Redis 只存任务元数据、正文摘要和精简结果。提交后断网不影响处理。部署前等待正在运行的任务结束。进程意外终止时不自动重放付费请求，未写回的任务在 16 分钟后查询显示 `execution_interrupted`。Redis 数据丢失或提前淘汰会导致任务、结果和去重记录丢失。对暂存 `file_id`，等任务结束再删除。
+
 ## 火山 TOS 整片中转
 
 先按 [部署说明](../deploy/vefaas/README.md) 准备私有配置。把它只读挂载到容器，允许应用用户读取。保留原有账号或渠道的 `video_read` 权限，关闭该 OAuth 账号的自动透传。只开放 TOS 时使用以下持久化环境变量，把 42 换成实际分组。保留挂载和环境变量，后续只替换镜像即可。
