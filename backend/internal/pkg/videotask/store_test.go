@@ -3,6 +3,7 @@ package videotask
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -41,8 +42,14 @@ func TestTaskAtomicSubmit(t *testing.T) {
 	}
 	wg.Wait()
 	require.Equal(t, int32(1), calls.Load())
-	require.Len(t, db.Keys(), 1)
-	data, err := db.Get(db.Keys()[0])
+	var records []string
+	for _, k := range db.Keys() {
+		if strings.HasPrefix(k, "video:task:v1:") {
+			records = append(records, k)
+		}
+	}
+	require.Len(t, records, 1)
+	data, err := db.Get(records[0])
 	require.NoError(t, err)
 	require.NotContains(t, data, "signed-source")
 	require.NotContains(t, data, "retry-secret")
@@ -66,7 +73,7 @@ func TestTaskExpiryOwnershipAndLatePublish(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, Completed, got.Status)
 	require.Equal(t, "answer", got.Result.Text)
-	require.Equal(t, Lifetime-time.Hour, db.TTL(db.Keys()[0]))
+	require.Equal(t, Lifetime-time.Hour, db.TTL(l.key))
 	db.FastForward(Lifetime)
 	_, err = s.Get(ctx, owner, initial.ID)
 	require.ErrorIs(t, err, ErrNotFound)

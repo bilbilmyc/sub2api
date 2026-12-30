@@ -63,7 +63,7 @@ func taskRouterWithRelay(t *testing.T, respond gin.HandlerFunc, relay *videorela
 			respond(c)
 		}
 	})
-	h := &videoTasks{store: videotask.Store{Redis: client}, gateway: r, slots: make(chan struct{}, 4), draining: func() bool { return false },
+	h := &videoTasks{store: videotask.Store{Redis: client}, gateway: r, draining: func() bool { return false },
 		downloader: openaivideo.NewDownloader([]string{"cdn.example.org"}, []int64{14}, ""),
 		enabled:    func(context.Context, *service.APIKey) bool { return true }}
 	h.downloader.SetRelay(relay)
@@ -131,6 +131,9 @@ func TestVideoTaskDisconnectPollAndRetry(t *testing.T) {
 	require.Equal(t, path, taskRequest(r, "owner", videoTaskPath, asyncVideoBody, "retry").Header().Get("Location"))
 	require.Equal(t, int32(1), calls.Load())
 	for _, k := range db.Keys() {
+		if !strings.HasPrefix(k, "video:task:v1:") {
+			continue
+		}
 		data, err := db.Get(k)
 		require.NoError(t, err)
 		require.NotContains(t, data, "secret")

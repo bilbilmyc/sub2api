@@ -30,7 +30,6 @@ type videoTasks struct {
 	gateway    http.Handler
 	downloader *openaivideo.Downloader
 	enabled    func(context.Context, *service.APIKey) bool
-	slots      chan struct{}
 	draining   func() bool
 }
 
@@ -40,10 +39,11 @@ func RegisterVideoTaskRoutes(r *gin.Engine, gateway *handler.OpenAIGatewayHandle
 	if db == nil || gateway == nil || !g.CodexVideoURLEnabled || len(g.CodexVideoURLGroupIDs) == 0 {
 		return
 	}
+	gateway.SetVideoTaskStore(videotask.Store{Redis: db})
 	downloader := openaivideo.NewDownloader(g.CodexVideoURLAllowedHosts, g.CodexVideoURLGroupIDs, g.CodexVideoURLTempDir)
 	downloader.SetRelay(g.VideoRelay)
 	h := &videoTasks{store: videotask.Store{Redis: db}, gateway: r, downloader: downloader,
-		enabled: gateway.IsVideoReadBridgeEnabledForAPIKey, slots: make(chan struct{}, 8), draining: drain.Draining}
+		enabled: gateway.IsVideoReadBridgeEnabledForAPIKey, draining: drain.Draining}
 	h.register(r, gin.HandlerFunc(auth))
 }
 
@@ -120,18 +120,6 @@ func (h *videoTasks) submit(c *gin.Context) {
 		taskError(c, 503, "server_draining")
 		return
 	}
-	select {
-	case h.slots <- struct{}{}:
-	default:
-		taskError(c, 429, "video_task_capacity")
-		return
-	}
-	started := false
-	defer func() {
-		if !started {
-			<-h.slots
-		}
-	}()
 	body, err := io.ReadAll(c.Request.Body)
 	if err != nil {
 		taskError(c, 413, "invalid_task_body")
@@ -141,7 +129,7 @@ func (h *videoTasks) submit(c *gin.Context) {
 		taskError(c, 400, "invalid_video_request")
 		return
 	}
-	sanitized, _, failure := h.downloader.Prepare(body, key.GroupID)
+	sanitized, source, failure := h.downloader.Prepare(body, key.GroupID)
 	if failure != nil {
 		taskError(c, failure.Status, failure.Code)
 		return
@@ -165,7 +153,12 @@ func (h *videoTasks) submit(c *gin.Context) {
 	req.Header.Set("Accept", "application/json")
 	req.RequestURI = req.URL.Path
 	req.Host, req.RemoteAddr, req.TLS = c.Request.Host, c.Request.RemoteAddr, c.Request.TLS
-	task, lease, err := h.store.Start(ctx, owner, idem, body)
+	task, lease, err := h.store.StartVideo(ctx, owner, idem, body, videotask.Info{Model: gjson.GetBytes(body, "model").String(), Source: source.Kind()})
+	if videotask.IsCapacity(err) {
+		c.Header("Retry-After", "5")
+		taskError(c, 429, err.Error())
+		return
+	}
 	if errors.Is(err, videotask.ErrConflict) {
 		taskError(c, 409, "idempotency_conflict")
 		return
@@ -176,10 +169,9 @@ func (h *videoTasks) submit(c *gin.Context) {
 	}
 	if lease != nil {
 		done := drain.TrackVideoTask()
-		started = true
+		req = req.WithContext(lease.Context(req.Context()))
 		go func() {
 			defer done()
-			defer func() { <-h.slots }()
 			h.run(req, task.ID, lease)
 		}()
 	}

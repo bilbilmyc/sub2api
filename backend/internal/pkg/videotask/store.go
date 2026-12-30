@@ -89,16 +89,22 @@ func (s Store) Get(ctx context.Context, owner Owner, id string) (Task, error) {
 	return r.Task, err
 }
 
-// Lease is held only by the request that won SET NX. CAS prevents a late
+// A lease belongs to a single admitted execution. CAS prevents a late
 // worker from resurrecting an expired record or overwriting a new generation.
 type Lease struct {
 	store   Store
 	key     string
 	initial []byte
 	record  record
+	tracker *Tracker
+	sync    bool
 }
 
 func (s Store) Start(ctx context.Context, owner Owner, idem string, body []byte) (Task, *Lease, error) {
+	return s.StartVideo(ctx, owner, idem, body, Info{})
+}
+
+func (s Store) StartVideo(ctx context.Context, owner Owner, idem string, body []byte, info Info) (Task, *Lease, error) {
 	random := uuid.New()
 	id := fmt.Sprintf("vt_%x", random[:])
 	if idem != "" {
@@ -115,7 +121,8 @@ func (s Store) Start(ctx context.Context, owner Owner, idem string, body []byte)
 	if err != nil {
 		return Task{}, nil, err
 	}
-	created, err := s.Redis.SetNX(ctx, storageKey, raw, Lifetime).Result()
+	lease := &Lease{store: s, key: storageKey, initial: raw, record: rec}
+	created, err := lease.admit(ctx, owner, info, now)
 	if err != nil {
 		return Task{}, nil, err
 	}
@@ -129,19 +136,26 @@ func (s Store) Start(ctx context.Context, owner Owner, idem string, body []byte)
 		}
 		return existing.Task, nil, nil
 	}
-	return rec.Task, &Lease{s, storageKey, raw, rec}, nil
+	return rec.Task, lease, nil
 }
 
 var publish = redis.NewScript(`
-local prev = redis.call('GET', KEYS[1])
-if prev == ARGV[2] then return 1 end
-if prev ~= ARGV[1] then return 0 end
-redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL')
+if ARGV[4] ~= '1' then
+    local prev = redis.call('GET', KEYS[1])
+    if prev ~= ARGV[2] and prev ~= ARGV[1] then return 0 end
+    if prev == ARGV[1] then redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL') end
+end
+redis.call('ZREM',KEYS[2],ARGV[3])
+if redis.call('HGET',KEYS[3],'status')=='processing' then
+    redis.call('HSET',KEYS[3],'status',ARGV[5],'finished_ms',ARGV[6],'error',ARGV[7],'http_status',ARGV[8])
+    if tonumber(ARGV[9])>0 then redis.call('HSETNX',KEYS[3],'tokens',ARGV[9]) end
+end
 return 1`)
 
 func (l *Lease) Finish(ctx context.Context, result *Result, failure *Failure) error {
 	r := l.record
-	r.CompletedAt = time.Now().Unix()
+	finished := time.Now()
+	r.CompletedAt = finished.Unix()
 	r.Status = Completed
 	if failure != nil {
 		r.Status = Failed
@@ -152,7 +166,14 @@ func (l *Lease) Finish(ctx context.Context, result *Result, failure *Failure) er
 	if err != nil {
 		return err
 	}
-	ok, err := publish.Run(ctx, l.store.Redis, []string{l.key}, l.initial, raw).Int()
+	code, httpStatus, tokens := "", 200, int64(0)
+	if failure != nil {
+		code, httpStatus = failure.Code, failure.HTTPStatus
+	}
+	if result != nil {
+		tokens = result.Usage.Total
+	}
+	ok, err := publish.Run(ctx, l.store.Redis, []string{l.key, activeKey, detailPrefix + l.tracker.token}, l.initial, raw, l.tracker.token, l.sync, r.Status, finished.UnixMilli(), code, httpStatus, tokens).Int()
 	if err != nil {
 		return err
 	}

@@ -23,6 +23,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/videorelay"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/videotask"
 	"github.com/google/uuid"
 )
 
@@ -172,6 +173,7 @@ func (r Remote) Upload(ctx context.Context, data Source, model string) (string, 
 		return "", fmt.Errorf("openaivideo: video is too large: %d bytes exceeds the limit of %d bytes", data.Size, uploadLimit)
 	}
 
+	videotask.Stage(ctx, "allocating", data.Size)
 	createDoc := ojson.NewDocString(`{}`)
 	if err := setAll(createDoc,
 		"file_name", defaultFilename,
@@ -212,6 +214,7 @@ func (r Remote) Upload(ctx context.Context, data Source, model string) (string, 
 	if err != nil {
 		return "", err
 	}
+	videotask.Stage(ctx, "uploading", data.Size)
 	if data.IsRelayed() {
 		err = data.relay.Upload(ctx, uploadURL, createResp.UploadHeaders)
 		switch {
@@ -227,6 +230,7 @@ func (r Remote) Upload(ctx context.Context, data Source, model string) (string, 
 		return "", err
 	}
 
+	videotask.Stage(ctx, "confirming", data.Size)
 	finalizeDoc := ojson.NewDocString(`{}`)
 	if createResp.PDFC2PAReservation {
 		if err = finalizeDoc.SetRawBytes("pdf_c2pa_create_request", createBody); err != nil {
@@ -236,6 +240,7 @@ func (r Remote) Upload(ctx context.Context, data Source, model string) (string, 
 	if err = r.finalize(ctx, createResp.FileID, finalizeDoc.Bytes()); err != nil {
 		return "", err
 	}
+	videotask.Stage(ctx, "analyzing", data.Size)
 	return fileURIPrefix + createResp.FileID, nil
 }
 

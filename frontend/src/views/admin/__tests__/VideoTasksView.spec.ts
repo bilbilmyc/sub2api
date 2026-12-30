@@ -1,0 +1,112 @@
+import { describe, expect, it, vi } from 'vitest'
+import { mount, flushPromises } from '@vue/test-utils'
+import { createI18n } from 'vue-i18n'
+import VideoTasksView from '../VideoTasksView.vue'
+import videoTasks from '@/i18n/locales/zh/videoTasks'
+import { report, setLimit } from '@/api/admin/videoTasks'
+
+vi.mock('@/api/admin/videoTasks', () => ({ report: vi.fn(), setLimit: vi.fn() }))
+vi.mock('@/components/layout/AppLayout.vue', () => ({ default: { template: '<main><slot /></main>' } }))
+vi.mock('@/components/common/Pagination.vue', () => ({ default: { template: '<div />' } }))
+vi.mock('@/api/admin/groups', () => ({
+  default: {},
+  getAll: async () => [
+    { id: 14, name: '自用' },
+    { id: 2, name: '渠道' }
+  ]
+}))
+vi.mock('@/stores/app', () => ({ useAppStore: () => ({ showSuccess: vi.fn(), showError: vi.fn() }) }))
+
+const snapshot = {
+  now_ms: 20000,
+  limits: { global: 8, group: 2, key: 2, groups: { 14: 4 }, keys: { 39: 1 } },
+  tasks: [
+    {
+      task_id: 'vt_abcd',
+      group_id: 2,
+      key_id: 39,
+      status: 'failed',
+      source: 'signed',
+      stage: 'uploading',
+      error: 'upstream_timeout',
+      http_status: 504,
+      started_ms: 10000,
+      finished_ms: 11000,
+      bytes: 0,
+      cost: null,
+      tokens: 0,
+      mode: 'async',
+      model: 'test'
+    },
+    {
+      task_id: 'vt_efgh',
+      group_id: 14,
+      key_id: 31,
+      status: 'processing',
+      source: 'private',
+      stage: 'analyzing',
+      started_ms: 5000,
+      bytes: 1048576,
+      cost: null,
+      tokens: 0,
+      mode: 'sync',
+      model: 'test'
+    }
+  ]
+} as const
+
+function page() {
+  const i18n = createI18n({ legacy: false, locale: 'zh', messages: { zh: { videoTasks } } })
+  return mount(VideoTasksView, {
+    global: {
+      plugins: [i18n],
+      stubs: {
+        AppLayout: { template: '<main><slot /></main>' },
+        BaseDialog: { props: ['show'], template: '<section v-if="show"><slot /></section>' },
+        Icon: true,
+        Pagination: true
+      }
+    }
+  })
+}
+
+describe('video task operations', () => {
+  it('filters by numeric key and edits the corresponding override', async () => {
+    vi.mocked(report).mockResolvedValue({ ...snapshot, tasks: [...snapshot.tasks] })
+    const w = page()
+    try {
+      await flushPromises()
+      expect(w.text()).toContain('1 / 8')
+      expect(w.findAll('tbody tr')).toHaveLength(2)
+      await w.get('input[type=search]').setValue('39')
+      expect(w.findAll('tbody tr')).toHaveLength(1)
+      await w.get('tbody tr td button').trigger('click')
+      expect(w.text()).toContain('504 upstream_timeout')
+      await w
+        .findAll('button')
+        .find((b) => b.text() === '调整此 Key 并发')!
+        .trigger('click')
+      expect((w.get('input[type=number]').element as HTMLInputElement).value).toBe('39')
+      const count = w.get('form').findAll('select')[1]
+      expect((count.element as HTMLSelectElement).value).toBe('1')
+      await count.setValue('2')
+      await w.get('form').trigger('submit')
+      await flushPromises()
+      expect(setLimit).toHaveBeenCalledWith('keys', 39, 2)
+      expect(w.find('form').exists()).toBe(false)
+    } finally {
+      w.unmount()
+    }
+  })
+  it('shows a recoverable error without inventing empty statistics', async () => {
+    vi.mocked(report).mockRejectedValueOnce(new Error('offline'))
+    const w = page()
+    try {
+      await flushPromises()
+      expect(w.get('[role=alert]').text()).toContain('无法获取任务')
+      expect(w.find('table').exists()).toBe(false)
+    } finally {
+      w.unmount()
+    }
+  })
+})

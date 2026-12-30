@@ -26,6 +26,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/videotask"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -39,6 +40,7 @@ import (
 
 // OpenAIGatewayHandler handles OpenAI API gateway requests
 type OpenAIGatewayHandler struct {
+	videoTasks                 videotask.Store
 	videoDownloader            *openaivideo.Downloader
 	compositeResolver          *service.CompositeRouteResolver
 	gatewayService             *service.OpenAIGatewayService
@@ -690,6 +692,15 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	if videoHandled {
 		return
 	}
+	if videoRead && h.videoTasks.Redis != nil && videotask.Tracking(c.Request.Context()) == nil && apiKey.OpenAIVideoGroupID() != nil {
+		// An internal dispatch already holds its async lease. Direct
+		// Responses calls share the exact same group and key limits.
+		finish, ok := h.beginSyncVideo(c, apiKey, reqModel, videoURL)
+		if !ok {
+			return
+		}
+		defer finish()
+	}
 
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 	routingStart := time.Now()
@@ -754,6 +765,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			h.errorResponse(c, http.StatusForbidden, "video_url_disabled", "Video bridge is not enabled for this group")
 			return
 		}
+		videotask.Stage(c.Request.Context(), "reading", 0)
 		source, cleanup, failure := h.videoDownloader.Download(c.Request.Context(), subject.UserID, videoURL)
 		if failure != nil {
 			h.errorResponse(c, failure.Status, failure.Code, failure.Message)
@@ -761,6 +773,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 		defer cleanup()
 		relayVideo = source.IsRelayed()
+		videotask.Stage(c.Request.Context(), "routing", source.Size)
 		c.Request = c.Request.WithContext(openaivideo.WithSource(c.Request.Context(), videoURL.ID, "video.mp4", source))
 	}
 	c.Request = c.Request.WithContext(service.WithOpenAIGuardianParentAffinity(
@@ -1201,6 +1214,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			sessionID := service.ExtractClientSessionID(c)
 			cyberBlocked := service.GetOpsCyberPolicy(c) != nil
 			channelUsageFields := clientRequestedUsageFields(c, attemptPolicy.Mapping, reqModel, res.UpstreamModel)
+			videoMonitor := videotask.Tracking(c.Request.Context())
 			h.submitOpenAIUsageRecordTask(c.Request.Context(), res, func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
 					Result:             res,
@@ -1220,6 +1234,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					PricingAt:          pricingAt,
 					CyberBlocked:       cyberBlocked,
 					NativeCompactionV2: nativeV2,
+					VideoMonitor:       videoMonitor,
 				}); err != nil {
 					logger.L().With(
 						zap.String("component", "handler.openai_gateway.responses"),

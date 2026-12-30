@@ -21,6 +21,20 @@ type URLInput struct {
 	relayGroupID int64
 }
 
+// Kind exposes the transport category without retaining a source URL.
+func (in *URLInput) Kind() string {
+	if in == nil || in.target == nil {
+		return "file"
+	}
+	if !isTOS(in.target) {
+		return "public"
+	}
+	if in.target.RawQuery != "" {
+		return "signed"
+	}
+	return "private"
+}
+
 // DownloadError contains only public constants. Never wrap errors containing
 // signed URLs, private IPs, local paths, upstream error bodies or credentials.
 type DownloadError struct {

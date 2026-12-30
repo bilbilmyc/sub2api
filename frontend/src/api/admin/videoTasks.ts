@@ -1,0 +1,40 @@
+import { apiClient } from '../client'
+
+export type Scope = 'global' | 'group' | 'key' | 'groups' | 'keys'
+export type State = 'processing' | 'completed' | 'failed'
+export interface VideoTask {
+  task_id: string
+  group_id: number
+  key_id: number
+  model: string
+  source: 'public' | 'signed' | 'private' | 'file'
+  mode: 'sync' | 'async'
+  status: State
+  stage: string
+  started_ms: number
+  finished_ms?: number
+  tokens: number
+  cost: number | null
+  bytes: number
+  http_status?: number
+  error?: string
+}
+export interface VideoReport {
+  now_ms: number
+  limits: {
+    global: number
+    group: number
+    key: number
+    groups: Record<number, number>
+    keys: Record<number, number>
+  }
+  tasks: VideoTask[]
+}
+
+export async function report(): Promise<VideoReport> {
+  return (await apiClient.get<VideoReport>('/admin/video-tasks')).data
+}
+
+export async function setLimit(scope: Scope, id: number, limit: number) {
+  await apiClient.put('/admin/video-tasks/limits', { scope, id, limit })
+}

@@ -317,6 +317,13 @@ const BatchImageIcon = {
     )
 }
 
+const VideoIcon = {
+  render: () => h('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.5' }, [
+    h('rect', { x: 2.5, y: 4.5, width: 19, height: 15, rx: 3 }),
+    h('path', { d: 'M10 9l5 3-5 3z', 'stroke-linejoin': 'round' })
+  ])
+}
+
 const ChartIcon = {
   render: () =>
     h(
@@ -794,6 +801,7 @@ const adminNavItems = computed((): NavItem[] => {
     { path: '/admin/ops', label: t('nav.ops'), icon: ChartIcon, featureFlag: flagOpsMonitoring },
     { path: '/admin/users', label: t('nav.users'), icon: UsersIcon, hideInSimpleMode: true },
     { path: '/admin/groups', label: t('nav.groups'), icon: FolderIcon },
+    { path: '/admin/video-tasks', label: t('videoTasks.title'), icon: VideoIcon },
     {
       path: '/admin/channels',
       label: t('nav.channelManagement'),
