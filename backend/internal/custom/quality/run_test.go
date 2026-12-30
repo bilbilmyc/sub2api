@@ -20,13 +20,23 @@ import (
 )
 
 func TestAdminComparison(t *testing.T) {
+	testAdminRun(t, false)
+}
+func TestAdminSingle(t *testing.T) {
+	testAdminRun(t, true)
+}
+func testAdminRun(t *testing.T, single bool) {
 	db := miniredis.RunT(t)
 	cli := redis.NewClient(&redis.Options{Addr: db.Addr(), MaxRetries: -1})
 	t.Cleanup(func() { _ = cli.Close() })
 	var mu sync.Mutex
 	var calls []int64
 	var inputs []string
+	var prepared []int64
 	prep := func(_ context.Context, id int64) (probe.Target, error) {
+		mu.Lock()
+		prepared = append(prepared, id)
+		mu.Unlock()
 		return probe.Target{Account: id, Proxy: id + 1, Identity: fmt.Sprintf("private_%d", id), Send: func(_ context.Context, body []byte) (*http.Response, error) {
 			mu.Lock()
 			calls = append(calls, id)
@@ -49,7 +59,20 @@ func TestAdminComparison(t *testing.T) {
 	for _, bad := range []string{strings.Replace(screen, "18", "35", 1), strings.Replace(screen, "12", "36", 1), strings.Replace(screen, "{", `{"prompt":"custom",`, 1)} {
 		call("POST", "", bad, 400)
 	}
-	first := call("POST", "", screen, 200)
+	start := screen
+	if single {
+		start = `{"candidate":35,"mode":"screen","confirm_calls":6}`
+		for _, bad := range []string{
+			`{"candidate":35,"mode":"screen","confirm_calls":12}`,
+			`{"candidate":35,"control":18,"mode":"screen","confirm_calls":6}`,
+			`{"candidate":35,"control":-1,"mode":"screen","confirm_calls":12}`,
+			`{"candidate":35,"mode":"full","confirm_calls":36}`,
+			`{"candidate":0,"mode":"full","confirm_calls":18}`,
+		} {
+			call("POST", "", bad, 400)
+		}
+	}
+	first := call("POST", "", start, 200)
 	var res struct {
 		Data summary `json:"data"`
 	}
@@ -66,6 +89,16 @@ func TestAdminComparison(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		require.Len(t, calls, n)
+		if single {
+			for _, id := range prepared {
+				require.Equal(t, int64(35), id)
+			}
+			require.Contains(t, snapshot, `"single":true`)
+			require.Contains(t, snapshot, `"assessment":{"account":35`)
+			require.NotContains(t, snapshot, `"account":0`)
+			require.NotContains(t, call("GET", "/trends?mode=screen", "", 200), `"0":`)
+			return
+		}
 		for i := 0; i < n; i += 2 {
 			require.Equal(t, int64(53), calls[i]+calls[i+1])
 			require.Equal(t, inputs[i], inputs[i+1])
@@ -75,11 +108,24 @@ func TestAdminComparison(t *testing.T) {
 			}
 		}
 	}
-	wait(12)
+	n := 2
+	if single {
+		n = 1
+	}
+	wait(6 * n)
 	require.Contains(t, call("GET", "/"+id+"/questions/1", "", 200), "reference")
 	extend := fmt.Sprintf(`{"candidate":35,"control":18,"mode":"extend","confirm_calls":24,"prior":%q}`, id)
+	if single {
+		call("POST", "", extend, 409)
+		extend = fmt.Sprintf(`{"candidate":35,"mode":"extend","confirm_calls":12,"prior":%q}`, id)
+	}
 	call("POST", "", extend, 200)
-	wait(36)
+	wait(18 * n)
+	if single {
+		require.Contains(t, call("GET", "/"+id+"/questions/17", "", 200), "reference")
+		call("POST", "", `{"candidate":35,"mode":"full","confirm_calls":18}`, 200)
+		wait(36)
+	}
 	call("POST", "", extend, 409)
 	db.FastForward(15 * 24 * time.Hour)
 	require.Contains(t, call("GET", "", "", 200), `"history":[]`)

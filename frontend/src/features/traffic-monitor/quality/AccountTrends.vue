@@ -137,7 +137,8 @@
             >
               <time>{{ stamp(p.at) }}</time>
               <strong>#{{ p.account }} · {{ score(p) }}</strong>
-              <span
+              <span class="marker" :class="p.state">{{ q(p.state) }}</span>
+              <span v-if="p.peer"
                 >{{ q('other') }} #{{ p.peer }} ·
                 {{ p.peer_valid ? p.peer_correct + ' / ' + p.peer_valid : '—' }}</span
               >
@@ -150,9 +151,7 @@
                 >{{ q('timeouts', p.timeouts) }} {{ p.timeout_task ? q(p.timeout_task) : '' }}</span
               >
               <span v-if="p.format">{{ q('formatCount', p.format) }}</span>
-              <span v-if="!p.eligible" class="muted">{{
-                q(p.peer_valid < data.questions ? 'incompletePeer' : 'partial')
-              }}</span>
+              <span v-if="!p.eligible" class="muted">{{ q('noMatch') }}</span>
               <span v-if="Object.keys(p.mistakes).length" class="text-amber-700 dark:text-amber-300">
                 {{ q('loss') }} ·
                 {{
@@ -218,7 +217,7 @@ const score = (p: { correct: number; missing: number; format: number }) => {
   const denominator = (data.value?.questions ?? 0) - p.missing - p.format
   return denominator > 0 ? p.correct + ' / ' + denominator : '—'
 }
-const priority = { repeat: 0, retest: 1, partial: 2, building: 3, steady: 4, untested: 5 }
+const priority = { repeat: 0, retest: 1, low: 1, partial: 2, building: 3, steady: 4, untested: 5 }
 const sheets = computed(
   () =>
     new Set(
@@ -226,7 +225,7 @@ const sheets = computed(
         .filter(
           (h) =>
             h.status === 'completed' &&
-            h.total === 2 * (data.value?.questions ?? 0) &&
+            h.total === (h.single ? 1 : 2) * (data.value?.questions ?? 0) &&
             h.version === data.value?.version
         )
         .map((h) => h.id)
@@ -321,6 +320,7 @@ onUnmounted(() => revision++)
 .marker.repeat {
   @apply bg-rose-100 text-rose-800 dark:bg-rose-900/40 dark:text-rose-200;
 }
+.marker.low,
 .marker.retest,
 .marker.partial {
   @apply bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-200;
@@ -332,6 +332,7 @@ onUnmounted(() => revision++)
   @apply flex-1 max-w-3.5 min-w-1 rounded-t-sm bg-primary-500;
 }
 .bar.repeat,
+.bar.low,
 .bar.retest {
   @apply bg-amber-500;
 }

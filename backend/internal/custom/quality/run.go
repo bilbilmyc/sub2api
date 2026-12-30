@@ -1,4 +1,4 @@
-// Package quality runs explicit admin comparisons, isolated from business
+// Package quality runs explicit admin assessments, isolated from business
 // scheduling, health-state writes, recovery, billing and notifications.
 package quality
 
@@ -26,7 +26,7 @@ const (
 	retention  = 14 * 24 * time.Hour
 )
 
-var errConflict = errors.New("comparison already active or expired")
+var errConflict = errors.New("assessment already active or expired")
 
 type manager struct {
 	db      *redis.Client
@@ -50,6 +50,7 @@ type summary struct {
 	Version  string   `json:"version"`
 	Model    string   `json:"model"`
 	Effort   string   `json:"effort"`
+	Single   bool     `json:"single"`
 	Accounts [2]int64 `json:"accounts"`
 	Proxies  [2]int64 `json:"proxies"`
 	Started  int64    `json:"started"`
@@ -70,9 +71,33 @@ type summary struct {
 
 type run struct {
 	summary
-	Seed     uint64    `json:"seed,string"`
-	Bindings [2]string `json:"bindings"`
-	Pairs    []pair    `json:"pairs"`
+	Seed       uint64    `json:"seed,string"`
+	Bindings   [2]string `json:"bindings"`
+	Assessment *point    `json:"assessment,omitempty"`
+	Pairs      []pair    `json:"pairs"`
+}
+
+// Keep the original two slots on disk for compatibility with paired runs.
+// A single run never prepares or sends a request to the unused slot.
+func accountCount(control int64) int {
+	if control == 0 {
+		return 1
+	}
+	return 2
+}
+
+func (r *run) questions() int {
+	return r.Total / accountCount(r.Accounts[1])
+}
+
+func (r *run) canExtend() bool {
+	if r.Status != "completed" || r.questions() != 6 || r.Done != r.Total {
+		return false
+	}
+	if r.Single {
+		return r.Valid+r.Formats[0] == 6
+	}
+	return r.Paired == 6
 }
 
 func (r *run) tally() {
@@ -91,6 +116,15 @@ func (r *run) tally() {
 			}
 		}
 		a, b := p.Sides[0], p.Sides[1]
+		if s.Single {
+			if a != nil && a.Status == "completed" && (a.Grade == "pass" || a.Grade == "wrong") {
+				s.Valid++
+				if a.Grade == "pass" {
+					s.Correct[0]++
+				}
+			}
+			continue
+		}
 		if a == nil || b == nil || a.Status != "completed" || b.Status != "completed" {
 			continue
 		}
@@ -130,21 +164,23 @@ func (r *run) tally() {
 func bind(t probe.Target) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(t.Identity))) }
 
 func (m *manager) prepareRun(ctx context.Context, ids [2]int64, mode, prior string) (*run, []bank.Question, error) {
-	if ids[0] < 1 || ids[1] < 1 || ids[0] == ids[1] {
-		return nil, nil, errors.New("different account IDs required")
+	if ids[0] < 1 || ids[1] < 0 || ids[0] == ids[1] {
+		return nil, nil, errors.New("invalid account IDs")
 	}
-	r := &run{Seed: rand.Uint64(), summary: summary{ID: uuid.NewString(), Version: bank.Version, Model: probe.Model, Effort: probe.Effort, Accounts: ids, Started: time.Now().UnixMilli(), Total: 12}}
+	n := accountCount(ids[1])
+	r := &run{Seed: rand.Uint64(), summary: summary{ID: uuid.NewString(), Version: bank.Version, Model: probe.Model, Effort: probe.Effort, Accounts: ids, Started: time.Now().UnixMilli(), Single: n == 1, Total: 6 * n}}
 	if mode == "full" {
-		r.Total = 36
+		r.Total = 18 * n
 	}
 	if mode == "extend" {
 		raw, err := m.db.Get(ctx, prefix+prior).Bytes()
-		if err != nil || json.Unmarshal(raw, r) != nil || r.ID != prior || r.Total != 12 || r.Done != 12 || r.Paired != 6 || r.Status != "completed" || r.Accounts != ids || r.Version != bank.Version || r.Model != probe.Model || r.Effort != probe.Effort || time.Since(time.UnixMilli(r.Started)) > 30*time.Minute {
+		if err != nil || json.Unmarshal(raw, r) != nil || r.ID != prior || !r.canExtend() || r.Single != (n == 1) || r.Accounts != ids || r.Version != bank.Version || r.Model != probe.Model || r.Effort != probe.Effort || time.Since(time.UnixMilli(r.Started)) > 30*time.Minute {
 			return nil, nil, errConflict
 		}
-		r.Total = 36
+		r.Total = 18 * n
 	}
-	for i, id := range ids {
+	r.Assessment = nil
+	for i, id := range ids[:n] {
 		t, err := m.prepare(ctx, id)
 		if err != nil || t.Account != id || t.Identity == "" || t.Send == nil {
 			return nil, nil, fmt.Errorf("unavailable_%d", id)
@@ -184,7 +220,7 @@ func (m *manager) save(r *run, begin bool) error {
 		if begin && r.Done > 0 {
 			var old run
 			raw, err := tx.Get(ctx, prefix+r.ID).Bytes()
-			if err != nil || json.Unmarshal(raw, &old) != nil || old.Status != "completed" || old.Total != 12 || old.Updated == 0 || old.Seed != r.Seed {
+			if err != nil || json.Unmarshal(raw, &old) != nil || !old.canExtend() || old.Accounts != r.Accounts || old.Updated == 0 || old.Seed != r.Seed {
 				return errConflict
 			}
 		}
@@ -202,6 +238,11 @@ func (m *manager) save(r *run, begin bool) error {
 		if len(entries) > 30 {
 			expired = entries[30].ID
 			entries = entries[:30]
+		}
+		// Freeze the decision alongside the answer sheet so later runs cannot
+		// change the explanation the administrator saw at completion.
+		if r.Single && r.Status == "completed" && r.Done == r.Total {
+			r.Assessment = assess(ctx, tx, r)
 		}
 		index, _ := json.Marshal(entries)
 		data, _ := json.Marshal(r)
@@ -280,6 +321,7 @@ func (m *manager) work(r *run, paper []bank.Question, mode string) {
 			}
 		}
 	}()
+	n := accountCount(r.Accounts[1])
 	timeouts := 0
 	for _, q := range paper {
 		if (mode == "screen" && q.Variant != 0) || (mode == "extend" && q.Variant == 0) {
@@ -288,7 +330,7 @@ func (m *manager) work(r *run, paper []bank.Question, mode string) {
 		idx := len(r.Pairs)
 		p := pair{Family: q.Family, Variant: q.Variant}
 		r.Pairs = append(r.Pairs, p)
-		for j := range 2 {
+		for j := range n {
 			if ctx.Err() != nil || !m.check(ctx, r.ID) {
 				r.Status = "cancelled"
 				return
@@ -296,7 +338,7 @@ func (m *manager) work(r *run, paper []bank.Question, mode string) {
 			if r.Done >= r.Total || m.save(r, false) != nil {
 				return
 			}
-			side := (idx + j + int(r.Seed%2)) % 2
+			side := (idx + j + int(r.Seed%2)) % n
 			a := m.execute(ctx, r, q, side)
 			r.Pairs[idx].Sides[side] = a
 			if ctx.Err() != nil {

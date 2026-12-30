@@ -2,9 +2,16 @@
   <section class="quality space-y-5 p-4 sm:p-6">
     <div class="flex flex-wrap items-start justify-between gap-3">
       <div>
-        <div class="flex items-center gap-5">
-          <button class="view" :aria-pressed="!overview" @click="overview = false">{{ q('compare') }}</button>
-          <button class="view" :aria-pressed="overview" @click="overview = true">{{ q('trends') }}</button>
+        <div class="flex flex-wrap items-center gap-x-5 gap-y-2">
+          <button
+            v-for="item in views"
+            :key="item"
+            class="view"
+            :aria-pressed="view === item"
+            @click="view = item"
+          >
+            {{ q(item) }}
+          </button>
         </div>
         <p v-if="snapshot" class="muted mt-1">
           {{ snapshot.model }} · {{ snapshot.effort }} · {{ q('version') }} {{ snapshot.version }}
@@ -15,7 +22,7 @@
       </button>
     </div>
     <AccountTrends
-      v-if="overview"
+      v-if="view === 'trends'"
       :accounts="accounts"
       :history="snapshot?.history ?? []"
       :initial="mode === 'full' ? 'full' : 'screen'"
@@ -25,10 +32,15 @@
     />
     <template v-else>
       <form
-        class="grid gap-3 sm:grid-cols-2 xl:grid-cols-[1fr_1fr_1fr_auto] xl:items-end"
+        class="grid gap-3 sm:grid-cols-2 xl:items-end"
+        :class="paired ? 'xl:grid-cols-[1fr_1fr_1fr_auto]' : 'xl:grid-cols-[1fr_1fr_auto]'"
         @submit.prevent="confirm(mode)"
       >
-        <label v-for="(key, i) in ['candidate', 'control']" :key="key" class="min-w-0 text-sm">
+        <label
+          v-for="(key, i) in paired ? ['candidate', 'control'] : ['candidate']"
+          :key="key"
+          class="min-w-0 text-sm"
+        >
           {{ q(key) }}
           <span v-if="ids[i] && options[ids[i]]" class="muted">{{ options[ids[i]].account_name }}</span>
           <input
@@ -48,35 +60,37 @@
         <label class="text-sm"
           >{{ q('choose')
           }}<select v-model="mode" class="input mt-1">
-            <option value="screen">{{ q('screen') }}</option>
-            <option value="full">{{ q('full') }}</option>
+            <option value="screen">{{ q('screen', calls('screen', paired)) }}</option>
+            <option value="full">{{ q('full', calls('full', paired)) }}</option>
           </select></label
         >
-        <button class="btn btn-primary" type="submit" :disabled="!ready">{{ q('newTest') }}</button>
+        <button class="btn btn-primary" type="submit" :disabled="!ready">
+          {{ q(paired ? 'newTest' : 'startSingle') }}
+        </button>
       </form>
-      <p v-if="ids[0] && ids[0] === ids[1]" class="text-sm text-amber-700 dark:text-amber-300">
+      <p v-if="paired && ids[0] && ids[0] === ids[1]" class="text-sm text-amber-700 dark:text-amber-300">
         {{ q('same') }}
       </p>
-      <p class="muted">{{ q('runHint') }}</p>
+      <p class="muted">{{ q(paired ? 'runHint' : 'singleHint') }}</p>
       <p v-if="failure" role="alert" class="text-sm text-rose-600 dark:text-rose-300">{{ failure }}</p>
       <div
-        v-if="snapshot?.history.length"
+        v-if="snapshot && (history.length || snapshot.active)"
         class="space-y-4 border-t border-gray-200 pt-5 dark:border-dark-700"
       >
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <label class="flex min-w-0 flex-wrap items-center gap-2 text-sm font-semibold"
+          <label v-if="history.length" class="flex min-w-0 flex-wrap items-center gap-2 text-sm font-semibold"
             >{{ q('history') }}
             <select class="input !w-auto max-w-full font-normal" :value="current?.id" @change="selectHistory">
-              <option v-for="h in snapshot.history" :key="h.id" :value="h.id">
-                {{ stamp(h.started) }} · #{{ h.accounts[0] }} / #{{ h.accounts[1] }} · {{ h.version }} ·
-                {{ h.total }}
+              <option v-for="h in history" :key="h.id" :value="h.id">
+                {{ stamp(h.started) }} · #{{ h.accounts[0] }}{{ h.single ? '' : ' / #' + h.accounts[1] }} ·
+                {{ q(h.total === calls('screen', !h.single) ? 'shortMode' : 'longMode') }}
               </option>
             </select>
           </label>
           <button
             v-if="snapshot.active && current?.id !== snapshot.active"
             class="btn btn-secondary btn-sm"
-            @click="refresh(snapshot.active)"
+            @click="openSheet(snapshot.active)"
           >
             {{ q('current') }}
           </button>
@@ -86,7 +100,7 @@
             :disabled="busy"
             @click="confirm('extend')"
           >
-            {{ q('extend') }}
+            {{ q('extend', calls('extend', paired)) }}
           </button>
           <button
             v-if="current && current.id === snapshot.active"
@@ -107,8 +121,10 @@
               :max="current.total"
             />
             <span>{{ q('progress', current.done, { total: current.total }) }}</span>
-            <span>{{ q('paired', current.paired) }}</span>
-            <span>{{ q('valid', current.valid) }}</span>
+            <template v-if="paired">
+              <span>{{ q('paired', current.paired) }}</span>
+              <span>{{ q('valid', current.valid) }}</span>
+            </template>
             <span v-if="current.review" class="font-semibold text-amber-700 dark:text-amber-300">{{
               q('review')
             }}</span>
@@ -116,9 +132,15 @@
           <p v-if="current.status === 'stopped'" class="text-sm text-amber-700 dark:text-amber-300">
             {{ q('statusHelp') }}
           </p>
-          <div class="grid gap-3 md:grid-cols-2">
+          <template v-if="current.single && current.status === 'completed'">
+            <AccountVerdict v-if="assessment" :point="assessment" :questions="current.total" />
+            <p v-else role="alert" class="text-sm text-amber-700 dark:text-amber-300">
+              {{ q('verdictMissing') }}
+            </p>
+          </template>
+          <div class="grid gap-3" :class="{ 'md:grid-cols-2': paired }">
             <div
-              v-for="(id, i) in current.accounts"
+              v-for="(id, i) in current.accounts.slice(0, sides)"
               :key="id"
               class="rounded-xl border border-gray-200 p-4 dark:border-dark-700"
             >
@@ -128,7 +150,7 @@
                   current.proxies[i] ? q('proxy') + ' #' + current.proxies[i] : q('direct')
                 }}</span>
               </div>
-              <dl class="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
+              <dl class="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3" :class="{ 'xl:grid-cols-5': !paired }">
                 <div v-for="(v, k) in metrics[i]" :key="k">
                   <dt class="muted">{{ q(String(k)) }}</dt>
                   <dd class="mt-1 font-mono text-sm font-semibold">{{ v }}</dd>
@@ -146,22 +168,27 @@
                 class="rounded border border-gray-200 px-2 py-1.5 dark:border-dark-700"
                 @click="refresh(h.id)"
               >
-                {{ stamp(h.started) }} · #{{ h.accounts[0] }} {{ h.correct[0] }} / {{ h.valid }} ·
-                #{{ h.accounts[1] }} {{ h.correct[1] }} / {{ h.valid }}
+                {{ stamp(h.started) }} · #{{ h.accounts[0] }} {{ h.correct[0] }} / {{ h.valid }} · #{{
+                  h.accounts[1]
+                }}
+                {{ h.correct[1] }} / {{ h.valid }}
               </button>
             </div>
           </div>
           <p
-            v-if="current.done > 2 * current.paired && current.status !== 'running'"
+            v-if="paired && current.done > 2 * current.paired && current.status !== 'running'"
             class="text-xs text-amber-700 dark:text-amber-300"
           >
             {{ q('excluded') }}
           </p>
-          <p class="muted">{{ q('screenTip') }}</p>
+          <p class="muted">{{ q(paired ? 'screenTip' : 'singleTip') }}</p>
           <div
-            class="grid grid-cols-[1fr_repeat(3,minmax(0,1fr))] items-center gap-x-1 gap-y-2 text-center text-xs sm:gap-x-4 sm:text-sm"
+            :class="shortSheet ? 'grid-cols-2' : 'grid-cols-[1fr_repeat(3,minmax(0,1fr))]'"
+            class="grid items-center gap-x-1 gap-y-2 text-center text-xs sm:gap-x-4 sm:text-sm"
           >
-            <strong v-for="k in ['unit', 'original', 'changed', 'noise']" :key="k">{{ q(k) }}</strong>
+            <strong v-for="k in shortSheet ? ['unit', 'original'] : ['unit', ...variants]" :key="k">{{
+              q(k)
+            }}</strong>
             <template v-for="family in families" :key="family">
               <span class="font-medium">{{ q(family) }}</span>
               <template v-for="(p, j) in grid[family]" :key="j">
@@ -172,7 +199,7 @@
                   :aria-label="q(family) + ' ' + q(variants[j]) + ' ' + q('answers')"
                   @click="show(p)"
                 >
-                  <span v-for="(x, i) in p.sides" :key="i" class="mark" :class="x?.grade">{{
+                  <span v-for="(x, i) in p.sides.slice(0, sides)" :key="i" class="mark" :class="x?.grade">{{
                     x ? q(x.grade) : '…'
                   }}</span>
                 </button>
@@ -180,13 +207,18 @@
               </template>
             </template>
           </div>
-          <p class="muted">
+          <p v-if="paired" class="muted">
             {{ current.total === 36 ? q('clean', current.clean, { m: current.behind }) : '' }}
             {{ current.proxies[0] !== current.proxies[1] ? q('different') : '' }} {{ q('limitedQuality') }}
           </p>
           <details class="muted">
-            <summary class="cursor-pointer">{{ q('score') }} · {{ q('firstText') }}</summary>
-            <p class="mt-2">{{ q('detailsHint') }}</p>
+            <summary class="cursor-pointer">{{ q(paired ? 'score' : 'rulesLink') }}</summary>
+            <p v-if="paired" class="mt-2">{{ q('detailsHint') }}</p>
+            <template v-else
+              ><p v-for="key in ['rulesA', 'rulesB', 'rulesC']" :key="key" class="mt-2">
+                {{ q(key) }}
+              </p></template
+            >
           </details>
         </template>
       </div>
@@ -198,9 +230,16 @@
       </div>
       <p class="muted">{{ q('retention') }}</p>
     </template>
-    <BaseDialog :show="!!pending" :title="q('newTest')" @close="pending = undefined">
+    <BaseDialog
+      :show="!!pending"
+      :title="q(pending?.control ? 'newTest' : 'startSingle')"
+      @close="pending = undefined"
+    >
       <template v-if="pending">
-        <p class="font-semibold">#{{ pending.candidate }} / #{{ pending.control }} · {{ q(pending.mode) }}</p>
+        <p class="font-semibold">
+          #{{ pending.candidate }}{{ pending.control ? ' / #' + pending.control : '' }} ·
+          {{ q(pending.mode, pending.confirm_calls) }}
+        </p>
         <p class="muted my-2">{{ snapshot?.model }} · {{ snapshot?.effort }}</p>
         <p class="text-sm">{{ q('cost', pending.confirm_calls) }}</p>
       </template>
@@ -216,8 +255,8 @@
       @close="detail = undefined"
     >
       <div v-if="detail" class="space-y-4">
-        <div class="grid gap-4 sm:grid-cols-2">
-          <div v-for="(x, i) in detail.sides" :key="i" class="min-w-0">
+        <div class="grid gap-4" :class="{ 'sm:grid-cols-2': paired }">
+          <div v-for="(x, i) in detail.sides.slice(0, sides)" :key="i" class="min-w-0">
             <template v-if="x">
               <strong>#{{ x.account }} · {{ q(x.grade) }}</strong>
               <p class="muted">
@@ -242,9 +281,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import AccountVerdict from './AccountVerdict.vue'
 import AccountTrends from './AccountTrends.vue'
 import type { AccountAvailability } from '@/api/admin/ops'
 import { duration } from '../api'
@@ -266,7 +306,10 @@ import {
 } from './api'
 
 const props = defineProps<{ initial: number; accounts?: Record<number, AccountAvailability> }>()
-const overview = ref(false)
+const views = ['single', 'trends', 'compare'] as const
+const view = ref<(typeof views)[number]>('single')
+const paired = computed(() => view.value === 'compare')
+const sides = computed(() => (paired.value ? 2 : 1))
 const trendRefresh = ref(0)
 function reload() {
   trendRefresh.value++
@@ -275,11 +318,15 @@ function reload() {
 function chooseAccount(id: number, selectedMode: TrendMode) {
   ids.value = [id, undefined]
   mode.value = selectedMode
-  overview.value = false
+  view.value = 'single'
 }
 function openSheet(id: string) {
-  overview.value = false
-  void refresh(id)
+  const h = snapshot.value?.history.find((x) => x.id === id)
+  if (!h) return
+  view.value = h.single ? 'single' : 'compare'
+  ids.value = [h.accounts[0], h.single ? undefined : h.accounts[1]]
+  mode.value = h.total === calls('screen', !h.single) ? 'screen' : 'full'
+  void nextTick(() => refresh(id))
 }
 const { t } = useI18n()
 const q = (key: string, n = 0, more: Record<string, number> = {}) =>
@@ -303,28 +350,46 @@ const snapshot = shallowRef<Snapshot>()
 const busy = ref(false),
   stopping = ref(false),
   failure = ref('')
-const current = computed(() => snapshot.value?.selected?.summary)
+const history = computed(() =>
+  (snapshot.value?.history ?? []).filter((h) =>
+    paired.value ? !h.single : h.single && (!ids.value[0] || h.accounts[0] === ids.value[0])
+  )
+)
+const current = computed(() => {
+  const s = snapshot.value?.selected?.summary
+  return s && history.value.some((h) => h.id === s.id) ? s : undefined
+})
+const assessment = computed(() => snapshot.value?.selected?.assessment)
+watch(
+  () => (view.value === 'trends' || current.value ? '' : history.value[0]?.id),
+  (id) => {
+    if (id) void refresh(id)
+  }
+)
 const pairs = computed(() => snapshot.value?.selected?.pairs ?? [])
 const ready = computed(
   () =>
     snapshot.value &&
     !snapshot.value.active &&
     !busy.value &&
-    ids.value[0] !== ids.value[1] &&
-    ids.value.every((id) => id && Number.isSafeInteger(id) && id > 0)
+    (!paired.value || ids.value[0] !== ids.value[1]) &&
+    ids.value.slice(0, sides.value).every((id) => id && Number.isSafeInteger(id) && id > 0)
 )
 const variants = ['original', 'changed', 'noise']
+const shortSheet = computed(() => current.value?.total === calls('screen', paired.value))
 const grid = computed(() =>
   Object.fromEntries(
     families.map((f) => [
       f,
-      variants.map((_, i) => pairs.value.find((p) => p.family === f && p.variant === i))
+      variants
+        .slice(0, shortSheet.value ? 1 : 3)
+        .map((_, i) => pairs.value.find((p) => p.family === f && p.variant === i))
     ])
   )
 )
 const baseline = computed(() => {
   const s = current.value
-  if (!s) return []
+  if (!s || s.single) return []
   return (snapshot.value?.history ?? [])
     .filter(
       (h) =>
@@ -343,25 +408,25 @@ const canExtend = computed(() => {
   const s = current.value
   return (
     s &&
-    s.total === 12 &&
+    s.total === calls('screen', paired.value) &&
     s.status === 'completed' &&
-    s.paired === 6 &&
+    (s.single ? s.valid + s.formats[0] === 6 : s.paired === 6) &&
     s.version === snapshot.value?.version &&
     !snapshot.value?.active &&
     Date.now() - s.started < 1800000
   )
 })
 const metrics = computed(() =>
-  [0, 1].map((i) => {
+  [0, 1].slice(0, sides.value).map((i) => {
     const s = current.value!
     const done = pairs.value.map((p) => p.sides[i]).filter((x): x is Attempt => !!x)
     const matched = pairs.value
-      .filter((p) => p.sides.every((x) => x?.status === 'completed'))
+      .filter((p) => p.sides.slice(0, sides.value).every((x) => x?.status === 'completed'))
       .map((p) => p.sides[i]!)
     const ms = median(matched, 'first_ms')
     return {
-      score: s.valid ? s.correct[i] + ' / ' + s.valid : '—',
-      only: s.only[i],
+      [s.single ? 'lastScore' : 'score']: s.valid ? s.correct[i] + ' / ' + s.valid : '—',
+      ...(s.single ? {} : { only: s.only[i] }),
       format: s.formats[i],
       firstText: ms ? (ms / 1000).toFixed(2) + ' s' : '—',
       reason: median(matched, 'reasoning') ?? '—',
@@ -379,7 +444,7 @@ async function show(p: Pair) {
   detail.value = p
   question.value = undefined
   missing.value = false
-  if (!p.sides.every(Boolean)) return
+  if (!p.sides.slice(0, sides.value).every(Boolean)) return
   try {
     const x = await readQuestion(current.value!.id, pairs.value.indexOf(p))
     if (detail.value === p) question.value = x
@@ -410,10 +475,10 @@ function confirm(m: Mode) {
   const [candidate, control] = m === 'extend' ? current.value!.accounts : ids.value
   pending.value = {
     candidate: candidate!,
-    control: control!,
+    ...(paired.value ? { control: control! } : {}),
     mode: m,
     prior: m === 'extend' ? current.value!.id : '',
-    confirm_calls: calls[m]
+    confirm_calls: calls(m, paired.value)
   }
 }
 async function launch() {

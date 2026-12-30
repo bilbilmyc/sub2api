@@ -47,9 +47,9 @@ func (m *manager) start(c *gin.Context) {
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
 	if err != nil || !jsontext.Value(raw).IsValid() || dec.Decode(&input) != nil || input.Confirm <= 0 ||
-		input.Confirm != map[string]int{"screen": 12, "full": 36, "extend": 24}[input.Mode] ||
+		input.Confirm != accountCount(input.Control)*map[string]int{"screen": 6, "full": 18, "extend": 12}[input.Mode] ||
 		(input.Mode == "extend" && uuid.Validate(input.Prior) != nil) || (input.Mode != "extend" && input.Prior != "") {
-		response.BadRequest(c, "Invalid comparison or call budget")
+		response.BadRequest(c, "Invalid assessment or call budget")
 		return
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)
@@ -62,15 +62,15 @@ func (m *manager) start(c *gin.Context) {
 		case strings.HasPrefix(err.Error(), "unavailable_"):
 			response.BadRequest(c, "Unavailable OpenAI OAuth account #"+strings.TrimPrefix(err.Error(), "unavailable_"))
 		default:
-			response.BadRequest(c, "Choose two distinct, eligible OpenAI OAuth accounts")
+			response.BadRequest(c, "Choose an eligible OpenAI OAuth account and a distinct control if provided")
 		}
 		return
 	}
 	if err = m.save(r, true); err != nil {
 		if errors.Is(err, errConflict) || errors.Is(err, redis.TxFailedErr) {
-			response.Error(c, 409, "Another comparison is active or this run has changed")
+			response.Error(c, 409, "Another assessment is active or this run has changed")
 		} else {
-			response.Error(c, 503, "Cannot persist comparison")
+			response.Error(c, 503, "Cannot persist assessment")
 		}
 		return
 	}
@@ -82,11 +82,11 @@ func (m *manager) stop(c *gin.Context) {
 	ctx := c.Request.Context()
 	id := c.Param("id")
 	if uuid.Validate(id) != nil || m.db.Get(ctx, lockKey).Val() != id {
-		response.Error(c, 409, "Comparison not active")
+		response.Error(c, 409, "Assessment not active")
 		return
 	}
 	if m.db.Set(ctx, prefix+"stop:"+id, 1, lease).Err() != nil {
-		response.Error(c, 503, "Cannot cancel comparison")
+		response.Error(c, 503, "Cannot cancel assessment")
 		return
 	}
 	response.Success(c, gin.H{"requested": true})
@@ -97,12 +97,12 @@ func (m *manager) read(c *gin.Context) {
 	data, err := m.db.MGet(ctx, lockKey, historyKey).Result()
 	entries := []summary{}
 	if err != nil || len(data) != 2 {
-		response.Error(c, 503, "Cannot read comparison history")
+		response.Error(c, 503, "Cannot read assessment history")
 		return
 	}
 	rawHistory, ok := data[1].(string)
 	if data[1] != nil && (!ok || json.Unmarshal([]byte(rawHistory), &entries) != nil) {
-		response.Error(c, 503, "Cannot read comparison history")
+		response.Error(c, 503, "Cannot read assessment history")
 		return
 	}
 	owner, _ := data[0].(string)
@@ -122,13 +122,13 @@ func (m *manager) read(c *gin.Context) {
 		var r run
 		raw, err := m.db.Get(ctx, prefix+id).Bytes()
 		if err != nil || json.Unmarshal(raw, &r) != nil {
-			response.Error(c, 503, "Comparison unavailable")
+			response.Error(c, 503, "Assessment unavailable")
 			return
 		}
 		if r.Status == "running" && s.ID != owner {
 			r.Status = "interrupted"
 		}
-		chosen = gin.H{"summary": r.summary, "pairs": r.Pairs}
+		chosen = gin.H{"summary": r.summary, "pairs": r.Pairs, "assessment": r.Assessment}
 	}
 	response.Success(c, gin.H{"history": entries, "active": owner, "selected": chosen, "model": probe.Model, "effort": probe.Effort, "version": bank.Version})
 }
@@ -137,12 +137,12 @@ func (m *manager) question(c *gin.Context) {
 	id := c.Param("id")
 	i, err := strconv.Atoi(c.Param("index"))
 	if uuid.Validate(id) != nil || err != nil || i < 0 || i >= 18 {
-		response.BadRequest(c, "Invalid comparison")
+		response.BadRequest(c, "Invalid assessment")
 		return
 	}
 	var r run
 	data, err := m.db.Get(c.Request.Context(), prefix+id).Bytes()
-	if err != nil || json.Unmarshal(data, &r) != nil || r.Version != bank.Version || i >= len(r.Pairs) || r.Pairs[i].Sides[0] == nil || r.Pairs[i].Sides[1] == nil {
+	if err != nil || json.Unmarshal(data, &r) != nil || r.Version != bank.Version || i >= len(r.Pairs) || r.Pairs[i].Sides[0] == nil || (!r.Single && r.Pairs[i].Sides[1] == nil) {
 		response.Error(c, 404, "Question unavailable")
 		return
 	}

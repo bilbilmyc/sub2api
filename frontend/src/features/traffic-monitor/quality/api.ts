@@ -1,13 +1,15 @@
 import { apiClient } from '@/api/client'
 
 export type Mode = 'screen' | 'full' | 'extend'
-export const calls = { screen: 12, full: 36, extend: 24 }
+const perAccount = { screen: 6, full: 18, extend: 12 }
+export const calls = (mode: Mode, paired: boolean) => perAccount[mode] * (paired ? 2 : 1)
 export const families = ['evidence', 'capacity', 'cache', 'queue', 'ledger', 'context'] as const
 export interface Summary {
   id: string
   version: string
   model: string
   effort: string
+  single?: boolean
   accounts: number[]
   proxies: number[]
   started: number
@@ -51,7 +53,7 @@ export interface Snapshot {
   version: string
   active: string
   history: Summary[]
-  selected: { summary: Summary; pairs: Pair[] | null } | null
+  selected: { assessment?: TrendPoint | null; summary: Summary; pairs: Pair[] | null } | null
 }
 export interface Question {
   prompt: string
@@ -60,7 +62,7 @@ export interface Question {
 export interface Launch {
   mode: Mode
   candidate: number
-  control: number
+  control?: number
   prior: string
   confirm_calls: number
 }
@@ -81,7 +83,7 @@ export function median(results: Attempt[], field: 'first_ms' | 'reasoning') {
 }
 
 export type TrendMode = 'screen' | 'full'
-export type TrendState = 'building' | 'partial' | 'steady' | 'retest' | 'repeat'
+export type TrendState = 'building' | 'low' | 'partial' | 'steady' | 'retest' | 'repeat'
 export interface TrendPoint {
   id: string
   account: number
@@ -102,6 +104,7 @@ export interface TrendPoint {
   eligible: boolean
   count: number
   baseline: number | null
+  since?: number
   state: TrendState
 }
 export interface Trends {

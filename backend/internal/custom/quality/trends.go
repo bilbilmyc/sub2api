@@ -56,17 +56,19 @@ type point struct {
 	Eligible    bool     `json:"eligible"`
 	Baseline    *float64 `json:"baseline"`
 	Count       int      `json:"count"`
+	Since       int64    `json:"since,omitempty"`
 	State       string   `json:"state"`
 }
 
-func archiveKey(version, model, effort string, total int) string {
-	return fmt.Sprintf("%strend:%s:%s:%s:%d", prefix, version, model, effort, total)
+// Original paired archives used the number of requests as their suffix.
+func archiveKey(version, model, effort string, questions int) string {
+	return fmt.Sprintf("%strend:%s:%s:%s:%d", prefix, version, model, effort, 2*questions)
 }
 
 func summarize(r *run) sample {
 	rec := sample{ID: r.ID, At: r.Started, Paper: r.Seed, Bindings: r.Bindings}
-	for i, id := range r.Accounts {
-		x := observation{Account: id, Proxy: r.Proxies[i], Missing: r.Total / 2, Mistakes: map[string]int{}}
+	for i, id := range r.Accounts[:accountCount(r.Accounts[1])] {
+		x := observation{Account: id, Proxy: r.Proxies[i], Missing: r.questions(), Mistakes: map[string]int{}}
 		var latency []int64
 		for _, p := range r.Pairs {
 			a := p.Sides[i]
@@ -111,7 +113,7 @@ func archive(ctx context.Context, p redis.Pipeliner, r *run) {
 	if r.Status != "completed" || r.Done != r.Total || r.Total == 0 {
 		return
 	}
-	key := archiveKey(r.Version, r.Model, r.Effort, r.Total)
+	key := archiveKey(r.Version, r.Model, r.Effort, r.questions())
 	rec := summarize(r)
 	data, _ := json.Marshal(rec)
 	p.ZAdd(ctx, key, redis.Z{Score: float64(rec.At), Member: data})
@@ -120,18 +122,13 @@ func archive(ctx context.Context, p redis.Pipeliner, r *run) {
 	p.Expire(ctx, key, retention)
 }
 
-type signal struct {
-	at   int64
-	peer string
-}
-
 type series struct {
-	binding string
-	proxy   int64
-	scores  []int
-	seen    map[uint64]bool
-	last    signal
-	points  []point
+	binding      string
+	proxy        int64
+	scores       []int
+	seen         map[uint64]bool
+	declineSince int64
+	points       []point
 }
 
 func (s *series) median() *float64 {
@@ -145,77 +142,73 @@ func (s *series) median() *float64 {
 	return &v
 }
 
-func (s *series) append(p point, rec sample, side, total int, peerBase *float64) {
-	p.Count = len(s.scores)
-	p.Baseline = s.median()
+func (s *series) append(p point, questions int) {
+	p.Count, p.Baseline = len(s.scores), s.median()
 	p.State = "partial"
 	if p.Eligible {
-		p.State = "building"
-		if p.Baseline != nil {
-			p.State = "steady"
-		}
-		threshold := 2.0
-		if total == 36 {
+		threshold := 2
+		if questions == 18 {
 			threshold = 3
 		}
-		drop := p.Baseline != nil && *p.Baseline-float64(p.Correct) >= threshold
-		peer := rec.Sides[1-side]
-		behind := 0
-		for family, n := range p.Mistakes {
-			if n > peer.Mistakes[family] {
-				behind++
-			}
-		}
-		relative := total == 36 && peer.Correct-p.Correct >= 3 && behind >= 2
-		if relative || drop {
+		drop := p.Baseline != nil && *p.Baseline-float64(p.Correct) >= float64(threshold)
+		switch {
+		case drop:
+			// Keep the pre-drop baseline until recovery. Only repeated losses
+			// spanning multiple families on independent papers may escalate.
 			p.State = "retest"
-		}
-		// An isolated miss, speed or reasoning tokens cannot escalate. Require
-		// consecutive full comparisons with two independently stable controls.
-		if relative && drop && peerBase != nil && float64(peer.Correct) >= *peerBase-1 {
-			other := rec.Bindings[1-side]
-			if s.last.at > 0 && p.At-s.last.at >= time.Hour.Milliseconds() && other != "" && other != s.last.peer {
-				p.State = "repeat"
+			switch {
+			case len(p.Mistakes) < 2:
+				s.declineSince = 0
+			case s.declineSince == 0:
+				s.declineSince = p.At
+			case p.At-s.declineSince >= time.Hour.Milliseconds():
+				p.State, p.Since = "repeat", s.declineSince
 			}
-			s.last = signal{at: p.At, peer: other}
-		} else {
-			s.last = signal{}
-		}
-		s.scores = append(s.scores, p.Correct)
-		if len(s.scores) > baselineLimit {
-			s.scores = s.scores[1:]
+		default:
+			s.declineSince = 0
+			switch {
+			case questions-p.Correct >= threshold:
+				p.State = "low"
+			case p.Baseline == nil:
+				p.State = "building"
+			default:
+				p.State = "steady"
+			}
+			s.scores = append(s.scores, p.Correct)
+			if len(s.scores) > baselineLimit {
+				s.scores = s.scores[1:]
+			}
 		}
 	}
 	s.points = append(s.points, p)
 }
 
-// Redis returns observations oldest first. Take both baselines before
-// appending either side. Changing role or peer preserves an account's history.
-// Switching proxy or upstream identity starts a new series.
-func trends(records []sample, total int) map[int64][]point {
+// Read oldest first. A paired test contributes an independent observation
+// per account. A missing control answer can never invalidate a healthy side.
+func trends(records []sample, questions int) map[int64][]point {
 	tracks := map[int64]*series{}
 	for _, r := range records {
-		if r.Sides[0].Account == r.Sides[1].Account || r.Bindings[0] == "" || r.Bindings[1] == "" || r.Bindings[0] == r.Bindings[1] {
+		if r.Sides[0].Account < 1 || r.Bindings[0] == "" {
 			continue
 		}
-		var prior [2]*float64
-		eligible := true
+		if r.Sides[1].Account != 0 && (r.Sides[0].Account == r.Sides[1].Account || r.Bindings[1] == "" || r.Bindings[0] == r.Bindings[1]) {
+			continue
+		}
 		for i, x := range r.Sides {
+			if x.Account < 1 {
+				continue
+			}
 			s := tracks[x.Account]
 			if s == nil || s.binding != r.Bindings[i] || s.proxy != x.Proxy {
 				s = &series{binding: r.Bindings[i], proxy: x.Proxy, seen: map[uint64]bool{}}
 				tracks[x.Account] = s
 			}
-			prior[i] = s.median()
-			if x.Missing != 0 || x.Format != 0 || s.seen[r.Paper] {
-				eligible = false
-			}
+			p := point{observation: x, ID: r.ID, At: r.At, Eligible: x.Missing == 0 && x.Format == 0 && !s.seen[r.Paper]}
 			s.seen[r.Paper] = true
-		}
-		for i, x := range r.Sides {
-			peer := r.Sides[1-i]
-			p := point{observation: x, ID: r.ID, At: r.At, Peer: peer.Account, PeerCorrect: peer.Correct, PeerValid: total/2 - peer.Missing - peer.Format, Eligible: eligible}
-			tracks[x.Account].append(p, r, i, total, prior[1-i])
+			if peer := r.Sides[1-i]; peer.Account > 0 {
+				p.Peer, p.PeerCorrect, p.PeerValid = peer.Account, peer.Correct, questions-peer.Missing-peer.Format
+			}
+			s.append(p, questions)
 		}
 	}
 	result := make(map[int64][]point, len(tracks))
@@ -226,25 +219,47 @@ func trends(records []sample, total int) map[int64][]point {
 	return result
 }
 
+func loadSamples(ctx context.Context, db redis.Cmdable, key, stop string, limit int64) ([]sample, error) {
+	cutoff := time.Now().Add(-retention).UnixMilli()
+	rows, err := db.ZRangeArgs(ctx, redis.ZRangeArgs{Key: key, ByScore: true, Start: stop, Stop: strconv.FormatInt(cutoff, 10), Rev: true, Count: limit}).Result()
+	if err != nil {
+		return nil, err
+	}
+	slices.Reverse(rows)
+	records := make([]sample, len(rows))
+	for i, row := range rows {
+		if err := json.Unmarshal([]byte(row), &records[i]); err != nil {
+			return nil, err
+		}
+	}
+	return records, nil
+}
+
+func assess(ctx context.Context, db redis.Cmdable, r *run) *point {
+	key := archiveKey(r.Version, r.Model, r.Effort, r.questions())
+	records, err := loadSamples(ctx, db, key, strconv.FormatInt(r.Started, 10), archiveLimit-1)
+	if err != nil {
+		// Keep the raw sheet available without claiming a verdict.
+		return nil
+	}
+	points := trends(append(records, summarize(r)), r.questions())[r.Accounts[0]]
+	if len(points) == 0 {
+		return nil
+	}
+	return &points[0]
+}
+
 func (m *manager) readTrends(c *gin.Context) {
-	total := map[string]int{"screen": 12, "full": 36}[c.Query("mode")]
-	if total == 0 {
+	questions := map[string]int{"screen": 6, "full": 18}[c.Query("mode")]
+	if questions == 0 {
 		response.BadRequest(c, "Choose screen or full")
 		return
 	}
-	key := archiveKey(bank.Version, probe.Model, probe.Effort, total)
-	cutoff := time.Now().Add(-retention).UnixMilli()
-	rows, err := m.db.ZRangeArgs(c.Request.Context(), redis.ZRangeArgs{Key: key, ByScore: true, Start: strconv.FormatInt(cutoff, 10), Stop: "+inf", Count: archiveLimit}).Result()
+	key := archiveKey(bank.Version, probe.Model, probe.Effort, questions)
+	records, err := loadSamples(c.Request.Context(), m.db, key, "+inf", archiveLimit)
 	if err != nil {
 		response.Error(c, http.StatusServiceUnavailable, "Cannot load trends")
 		return
 	}
-	records := make([]sample, len(rows))
-	for i, row := range rows {
-		if json.Unmarshal([]byte(row), &records[i]) != nil {
-			response.Error(c, http.StatusServiceUnavailable, "Trend data unavailable")
-			return
-		}
-	}
-	response.Success(c, gin.H{"accounts": trends(records, total), "version": bank.Version, "model": probe.Model, "effort": probe.Effort, "questions": total / 2})
+	response.Success(c, gin.H{"accounts": trends(records, questions), "version": bank.Version, "model": probe.Model, "effort": probe.Effort, "questions": questions})
 }

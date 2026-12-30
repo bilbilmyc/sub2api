@@ -222,9 +222,9 @@
                     <button
                       v-if="availability?.account[id]?.platform === 'openai'"
                       class="link text-xs"
-                      @click="compareAccount(id)"
+                      @click="assessAccount(id)"
                     >
-                      {{ v('assess.compare') }}
+                      {{ v('assess.single') }}
                     </button>
                   </td>
                   <td>
@@ -491,7 +491,7 @@ const total = computed(() =>
       : requests.value.length
 )
 const slice = <T,>(list: T[]) => list.slice((page.value - 1) * size.value, page.value * size.value)
-function compareAccount(id: number) {
+function assessAccount(id: number) {
   testID.value = id
   tab.value = 'assess.quality'
 }
