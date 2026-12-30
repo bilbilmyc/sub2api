@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/videorelay"
 )
 
 type recordedRequest struct {
@@ -955,4 +956,26 @@ func TestProbeVideoToolAndUnknownToolClassification(t *testing.T) {
 			}
 		}
 	})
+}
+
+// This tests the full-width file_size on the create request without allocating
+// media or contacting an upstream. An explicit upstream refusal stays a 413.
+func TestRelayedUploadUsesUpstreamSizeDecision(t *testing.T) {
+	size := int64(5<<30) + 17
+	transport := &fakeTransport{}
+	transport.handle = func(req recordedRequest, _ int) *http.Response {
+		if req.URL != filesURL || req.Method != "POST" || ojson.ParseBytes([]byte(req.Body)).Get("file_size").Int() != size {
+			t.Fatalf("unexpected file creation request: %s", req.Body)
+		}
+		return response(http.StatusRequestEntityTooLarge, "application/json", "{}")
+	}
+	remote := newRemote(transport)
+	if _, err := remote.Upload(t.Context(), Source{Size: size}, "test"); err == nil || len(transport.all()) != 0 {
+		t.Fatal("local upload must keep its existing safety check")
+	}
+	_, err := remote.Upload(t.Context(), Source{Size: size, relay: &videorelay.Object{}}, "test")
+	status, ok := errors.AsType[UpstreamStatusError](err)
+	if !ok || status.StatusCode() != 413 || status.BeforeUpload() || len(transport.all()) != 1 {
+		t.Fatalf("size rejection was lost or retried: %v", err)
+	}
 }

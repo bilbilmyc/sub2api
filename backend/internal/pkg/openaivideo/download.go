@@ -113,7 +113,9 @@ func (d *Downloader) Download(ctx context.Context, uid int64, input *URLInput) (
 			case errors.Is(err, videorelay.ErrSource):
 				return Source{}, nil, &DownloadError{400, "invalid_video_source", "Video source is not an accessible MP4"}
 			case errors.Is(err, videorelay.ErrLarge):
-				return Source{}, nil, &DownloadError{413, "file_too_large", "Video exceeds the 256 MiB relay limit"}
+				return Source{}, nil, &DownloadError{413, "file_too_large", "Video size rejected by the transfer service"}
+			case errors.Is(err, videorelay.ErrStorage):
+				return Source{}, nil, &DownloadError{http.StatusInsufficientStorage, "video_relay_storage", "Insufficient temporary storage in the video relay"}
 			default:
 				return Source{}, nil, &DownloadError{502, "video_relay_unavailable", "Video relay preflight failed"}
 			}

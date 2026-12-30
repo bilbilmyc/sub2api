@@ -22,16 +22,14 @@ import (
 	"unicode/utf8"
 )
 
-const (
-	MaxBytes = 256 << 20
-	protocol = "sub2-video-v1"
-)
+const protocol = "sub2-video-v1"
 
 var (
 	ErrConfig    = errors.New("invalid video relay configuration (check private file, HTTPS endpoint, key and TOS hosts)")
 	ErrWorker    = errors.New("video relay unavailable")
 	ErrSource    = errors.New("video source rejected")
-	ErrLarge     = errors.New("video exceeds relay size limit")
+	ErrLarge     = errors.New("video size rejected by transfer service")
+	ErrStorage   = errors.New("insufficient video relay scratch space")
 	hostPattern  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\.tos-[a-z0-9-]+\.(?:i?volces)\.com$`)
 	ownerPattern = regexp.MustCompile(`^[0-9]{1,32}$`)
 )
@@ -303,6 +301,8 @@ func (c *Client) call(ctx context.Context, j job) (result, error) {
 		switch out.Status {
 		case "invalid_source":
 			return result{}, ErrSource
+		case "storage_exhausted":
+			return result{}, ErrStorage
 		case "too_large":
 			return result{}, ErrLarge
 		case "source_unavailable", "upload_failed", "network_error", "busy", "deadline", "role_unavailable":
@@ -347,9 +347,7 @@ func (c *Client) InspectForGroup(ctx context.Context, u *url.URL, groupID int64)
 	if err != nil {
 		return nil, err
 	}
-	if out.Size > MaxBytes {
-		return nil, ErrLarge
-	}
+	// File bytes stay in the relay. Only validate the wire metadata here.
 	if out.Size < 24 || out.ETag == "" || len(out.ETag) > 192 {
 		return nil, ErrSource
 	}

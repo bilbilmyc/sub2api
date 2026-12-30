@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/videorelay"
 	"github.com/google/uuid"
 )
 
@@ -165,7 +166,9 @@ func (r Remote) Upload(ctx context.Context, data Source, model string) (string, 
 	if data.Size <= 0 {
 		return "", errors.New("openaivideo: empty upload")
 	}
-	if data.Size > uploadLimit {
+	// Relayed uploads only send the size to the Files API. The upstream
+	// decides whether to issue an upload URL. Local uploads keep their bound.
+	if !data.IsRelayed() && data.Size > uploadLimit {
 		return "", fmt.Errorf("openaivideo: video is too large: %d bytes exceeds the limit of %d bytes", data.Size, uploadLimit)
 	}
 
@@ -211,6 +214,12 @@ func (r Remote) Upload(ctx context.Context, data Source, model string) (string, 
 	}
 	if data.IsRelayed() {
 		err = data.relay.Upload(ctx, uploadURL, createResp.UploadHeaders)
+		switch {
+		case errors.Is(err, videorelay.ErrLarge):
+			return "", NewPostUploadStatusError(http.StatusRequestEntityTooLarge)
+		case errors.Is(err, videorelay.ErrStorage):
+			return "", NewPostUploadStatusError(http.StatusInsufficientStorage)
+		}
 	} else {
 		err = putBlob(ctx, r.Do, uploadURL, createResp.UploadHeaders, data)
 	}
@@ -432,6 +441,10 @@ func (r Remote) postBackendJSON(opCtx, parentCtx context.Context, target string,
 	})
 	defer stopCloseOnDeadline()
 	defer closeBody(resp)
+	// A file-size rejection should not trigger retries on another account.
+	if resp.StatusCode == http.StatusRequestEntityTooLarge {
+		return nil, NewPostUploadStatusError(resp.StatusCode)
+	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusTooManyRequests {
 		rawBody, _ := readLimited(resp.Body, maxErrorBodyBytes)
 		if target == filesURL {

@@ -120,7 +120,7 @@ func TestVideoRelayIAMPolicy(t *testing.T) {
 }
 
 func TestVideoRelayAuthenticatedReceipt(t *testing.T) {
-	const size = 112 << 20
+	const size int64 = (5 << 30) + 17
 	var c *Client
 	var previous []byte
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -151,7 +151,10 @@ func TestVideoRelayAuthenticatedReceipt(t *testing.T) {
 				t.Error("source absent")
 			}
 			if strings.Contains(j.Source, "big.mp4") {
-				out.Size = MaxBytes + 1
+				out.Status = "too_large" // Older workers can still enforce their own limit.
+			}
+			if strings.Contains(j.Source, "storage.mp4") {
+				out.Status = "storage_exhausted"
 			}
 			if strings.Contains(j.Source, "missing.mp4") {
 				out.Status = "invalid_source"
@@ -206,6 +209,8 @@ func TestVideoRelayAuthenticatedReceipt(t *testing.T) {
 	require.ErrorIs(t, obj.Upload(t.Context(), dst, headers), ErrWorker)
 	_, err = c.Inspect(t.Context(), source("big.mp4"))
 	require.ErrorIs(t, err, ErrLarge)
+	_, err = c.Inspect(t.Context(), source("storage.mp4"))
+	require.ErrorIs(t, err, ErrStorage)
 	_, err = c.Inspect(t.Context(), source("missing.mp4"))
 	require.ErrorIs(t, err, ErrSource)
 	require.NoError(t, c.Health(t.Context()))

@@ -2092,6 +2092,10 @@ func (s *OpenAIGatewayService) writeOpenAIVideoPostUploadFailure(c *gin.Context,
 	if statusErr, ok := errors.AsType[openaivideo.UpstreamStatusError](err); ok {
 		setOpsUpstreamError(c, statusErr.StatusCode(), statusErr.Error(), "")
 		switch statusErr.StatusCode() {
+		case http.StatusRequestEntityTooLarge:
+			return s.writeOpenAIVideoLocalError(c, http.StatusRequestEntityTooLarge, "file_too_large", "Video size rejected by the upload service", statusErr)
+		case http.StatusInsufficientStorage:
+			return s.writeOpenAIVideoLocalError(c, http.StatusInsufficientStorage, "video_relay_storage", "Insufficient temporary storage for video transfer", statusErr)
 		case http.StatusBadRequest:
 			return s.writeOpenAIVideoLocalError(c, http.StatusBadRequest, "invalid_request_error", "Video upstream rejected the request", statusErr)
 		case http.StatusTooManyRequests:

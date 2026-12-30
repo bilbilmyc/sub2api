@@ -98,6 +98,10 @@ func TestTaskInterruptedAndNoReplay(t *testing.T) {
 }
 
 func TestTaskResultValidation(t *testing.T) {
+	for status, code := range map[int]string{413: "file_too_large", 507: "video_relay_storage"} {
+		_, failure := Extract(status, nil)
+		require.Equal(t, &Failure{code, status}, failure)
+	}
 	for _, bad := range []string{"", `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"no video"}]}]}`, `{"status":"incomplete"}`, `{"status":"completed","output":[{"type":"video_read_call","status":"completed"}]}`} {
 		result, failure := Extract(200, []byte(bad))
 		require.Nil(t, result)

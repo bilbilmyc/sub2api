@@ -195,7 +195,9 @@ class PublicTest(unittest.TestCase):
         ]:
             dial.return_value = bad
             self.assertEqual(run_job(INSPECT)["status"], "invalid_source")
-        with patch("index.LIMIT", 1024):
+        with patch("index.os.fstatvfs") as fs:
+            fs.return_value.f_frsize = 1
+            fs.return_value.f_bavail = worker.SCRATCH_RESERVE + 1024
             for bad in [reply(200, clip()), reply(200, **{"Content-Length": "1025"})]:
                 dial.return_value = bad
-                self.assertEqual(run_job(INSPECT)["status"], "too_large")
+                self.assertEqual(run_job(INSPECT)["status"], "storage_exhausted")

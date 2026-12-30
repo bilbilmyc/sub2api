@@ -28,7 +28,11 @@ func Extract(status int, body []byte) (*Result, *Failure) {
 	if status != 200 {
 		code := "gateway_error"
 		switch status {
-		case 400, 413, 422:
+		case 413:
+			code = "file_too_large"
+		case 507:
+			code = "video_relay_storage"
+		case 400, 422:
 			code = "invalid_video_or_request"
 		case 401, 403:
 			code = "access_denied"

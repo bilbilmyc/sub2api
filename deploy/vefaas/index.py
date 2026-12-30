@@ -1,6 +1,7 @@
 """Private control protocol for the veFaaS event handler. Nothing logs signed URLs."""
 
 import base64
+import errno
 import hashlib
 import http.client
 import json
@@ -16,10 +17,11 @@ from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from Cryptodome.Cipher import AES
+
 from public_https import Rejected, open_url, require
 
 PROTOCOL = b"sub2-video-v1"
-LIMIT = 256 << 20
+SCRATCH_RESERVE = 32 << 20  # Leave space for the function runtime.
 CHUNK = 256 << 10
 ROOT = Path(__file__).resolve().parent
 _seen = {}
@@ -274,6 +276,12 @@ class FullInspection(Exception):
     pass
 
 
+def check_size(value):
+    # Byte counts travel as signed int64 in the Go control protocol. Never
+    # coerce floats or accept booleans, even for authenticated upload jobs.
+    require(type(value) is int and value > 0 and value.bit_length() <= 63)
+
+
 def inspect_mp4(host, path, deadline=None):
     # GET signatures need not authorize HEAD. Read at most 12 bounded ranges.
     length = 0
@@ -311,7 +319,7 @@ def inspect_mp4(host, path, deadline=None):
                 )
                 require(match and int(match[1]) == at)
                 total = int(match[3])
-                require(0 < total <= LIMIT, "too_large")
+                check_size(total)
                 tag = obj.getheader("ETag", "")
                 require(0 < len(tag) <= 192 and not tag.startswith("W/"))
                 require(not etag or (etag == tag and total == length))
@@ -378,8 +386,15 @@ def strong_tag(obj):
     return tag if re.fullmatch(r'"[!#-~]{0,180}"', tag) else ""
 
 
+def check_space(f, needed):
+    # Temporary storage may be shared. Use current free space on the actual
+    # backing filesystem, including for responses without Content-Length.
+    fs = os.fstatvfs(f.fileno())
+    require(fs.f_bavail * fs.f_frsize >= needed + SCRATCH_RESERVE, "storage_exhausted")
+
+
 @contextmanager
-def staged_public(obj, deadline):
+def staged_public(obj, deadline, expected=None):
     # Support web servers that ignore Range or omit ETag or Content-Length.
     # Never send an unvalidated response body to the upload destination.
     check_status(obj.status, 200, "invalid_source")
@@ -388,20 +403,29 @@ def staged_public(obj, deadline):
     require(not transfer or (transfer == "chunked" and raw_size is None))
     if raw_size is not None:
         require(re.fullmatch(r"[0-9]{1,20}", raw_size))
-        require(0 < int(raw_size) <= LIMIT, "too_large")
+        declared = int(raw_size)
+        check_size(declared)
+        require(expected is None or declared == expected)
+        expected = declared
     size = 0
     digest = hashlib.sha256()
     with tempfile.TemporaryFile() as f:
+        if expected is not None:
+            check_space(f, expected)
         while True:
             require(time.monotonic() < deadline, "deadline")
-            data = obj.read(min(CHUNK, LIMIT + 1 - size))
+            data = obj.read(
+                CHUNK if expected is None else min(CHUNK, expected + 1 - size)
+            )
             if not data:
                 break
             size += len(data)
-            require(size <= LIMIT, "too_large")
+            check_size(size)
+            require(expected is None or size <= expected)
+            check_space(f, len(data))
             digest.update(data)
-            f.write(data)
-        require(raw_size is None or int(raw_size) == size)
+            require(f.write(data) == len(data), "storage_exhausted")
+        require(expected is None or expected == size)
         budget = 8 << 20
 
         def read(at, n):
@@ -437,6 +461,8 @@ def inspect_public(raw, deadline):
 
 
 def check_status(status, expected, reason):
+    if status == 413 and reason == "upload_failed":
+        raise Rejected("too_large")
     if status in (408, 429, 500, 502, 503, 504):
         raise ConnectionError()
     require(status == expected, reason)
@@ -470,7 +496,7 @@ def transfer_source(job, hosts, deadline):
         with open_url(job["source"], deadline, headers) as obj:
             if headers:
                 require(strong_tag(obj) == tag)
-            with staged_public(obj, deadline) as (f, info):
+            with staged_public(obj, deadline, expected=size) as (f, info):
                 require(info["size"] == size and (headers or info["etag"] == tag))
                 yield f
         return
@@ -506,7 +532,7 @@ def put_once(job, hosts, deadline):
     else:
         dst_host, dst_path = endpoint(job["destination"])
     size = job["size"]
-    require(0 < size <= LIMIT, "too_large")
+    check_size(size)
     headers = job.get("headers", {}).copy()
     for k, v in headers.items():
         require(
@@ -624,7 +650,13 @@ def execute(job, hosts, probe_host, rules=(), context=None, public_groups=()):
             return {"status": "invalid_source", "attempts": attempts}
         except ssl.SSLCertVerificationError:
             break
-        except (OSError, EOFError, http.client.HTTPException):
+        except (OSError, EOFError, http.client.HTTPException) as exc:
+            if isinstance(exc, OSError) and exc.errno in (
+                errno.ENOSPC,
+                errno.EDQUOT,
+                errno.EFBIG,
+            ):
+                return {"status": "storage_exhausted", "attempts": attempts}
             if attempts == 3 or deadline - time.monotonic() < 35:
                 break
             time.sleep(0.4 * attempts)

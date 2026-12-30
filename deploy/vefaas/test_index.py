@@ -242,11 +242,11 @@ class RelayTest(unittest.TestCase):
             self.assertEqual(headers["If-Match"], "v1")
             self.assertTrue(headers["Range"].startswith(f"bytes={pos}-"))
         connect.side_effect = [
-            response(206, {"Content-Range": f"bytes 0-20/{worker.LIMIT + 1}"})
+            response(206, {"Content-Range": f"bytes 0-20/{1 << 63}"})
         ]
         self.assertEqual(
             worker.execute({"op": "inspect", "source": SOURCE}, {HOST}, "")["status"],
-            "too_large",
+            "invalid_source",
         )
 
     @patch("index.http.client.HTTPSConnection")
