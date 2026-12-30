@@ -26,6 +26,7 @@ type Downloader struct {
 	relay      *videorelay.Client
 	mu         sync.Mutex
 	total      downloadUsage
+	relaySlots chan struct{}
 	users      map[int64]downloadUsage
 }
 type downloadUsage struct {
@@ -34,7 +35,7 @@ type downloadUsage struct {
 }
 
 func NewDownloader(hosts []string, groups []int64, dir string) *Downloader {
-	d := &Downloader{dir: dir, groups: groups, users: make(map[int64]downloadUsage)}
+	d := &Downloader{relaySlots: make(chan struct{}, DefaultMaxActiveReads), dir: dir, groups: groups, users: make(map[int64]downloadUsage)}
 	for _, host := range hosts {
 		if host = strings.ToLower(strings.TrimSpace(host)); host != "" {
 			d.hosts = append(d.hosts, host)
@@ -107,13 +108,19 @@ func (d *Downloader) Download(ctx context.Context, uid int64, input *URLInput) (
 	if !useRelay && (d.relay.PublicEnabled() || !d.allowedURL(input.target)) {
 		return Source{}, nil, invalidURL
 	}
-	if failure := d.reserve(uid); failure != nil {
-		return Source{}, nil, failure
-	}
-	// Reserve the usual concurrency slot, but never stage an internal object.
+	// Relayed transfers run on veFaaS and do not hold local MP4 storage.
+	// The shared video admission limits apply before this point.
 	// A rejected source must never fall back to a local download.
 	if useRelay {
-		release := sync.OnceFunc(func() { d.release(uid, 1, DefaultMaxFileBytes) })
+		if uid <= 0 {
+			return Source{}, nil, userQuota
+		}
+		select {
+		case d.relaySlots <- struct{}{}:
+		default:
+			return Source{}, nil, globalQuota
+		}
+		release := sync.OnceFunc(func() { <-d.relaySlots })
 		if len(d.groups) == 0 {
 			release()
 			return Source{}, nil, invalidURL
@@ -133,6 +140,9 @@ func (d *Downloader) Download(ctx context.Context, uid int64, input *URLInput) (
 			}
 		}
 		return Source{relay: object, Size: object.Size()}, release, nil
+	}
+	if failure := d.reserve(uid); failure != nil {
+		return Source{}, nil, failure
 	}
 	file, err := os.CreateTemp(d.dir, "sub2-video-*.mp4")
 	if err != nil {

@@ -41,7 +41,7 @@ func TestVideoAdminAuthorizationAndLimits(t *testing.T) {
 	body := `{"scope":"group","id":0,"limit":1}`
 	require.Equal(t, 403, call("user", "").Code)
 	require.Equal(t, 403, call("user", body).Code)
-	for _, bad := range []string{`{"scope":"key"}`, `{"scope":"groups","limit":-1}`, `{"scope":"global","limit":9}`, `{"scope":"unknown","limit":2}`} {
+	for _, bad := range []string{`{"scope":"key"}`, `{"scope":"groups","limit":-1}`, `{"scope":"global","limit":33}`, `{"scope":"unknown","limit":2}`} {
 		require.Equal(t, 400, call("admin", bad).Code)
 	}
 	require.Equal(t, 200, call("admin", body).Code)

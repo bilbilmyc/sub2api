@@ -21,7 +21,7 @@
 走 CDN 或预计耗时较长时，使用以下两步。同步接口 `POST /v1/responses` 仍可用。
 
 1. 将与同步接口相同的单视频 JSON 提交到 `POST /v1/video/tasks`，保持 `stream: false` 和服务端 `video_read`。接受同组的 `video_url` 或本实例暂存的 `file_id`。不要加 `background: true`。返回 HTTP 202，包含 `task_id`、`status`、`poll_url` 和 Unix 秒时间戳 `expires_at`。
-2. 使用同一 API Key 每 5 秒查询一次 `GET /v1/video/tasks/{task_id}`。处理时状态为 `processing`，完成后读取 `result.output_text`、`result.video_reads`（起止秒数）和 `result.usage`。失败时状态为 `failed`，检查 `error.code` 和 `error.http_status`。HTTP 200 仅表示查询成功。不存在、过期或无权查看的任务返回 404。
+2. 使用同一 API Key 每 5 秒查询一次 `GET /v1/video/tasks/{task_id}`。排队时状态为 `queued`，执行中为 `processing`，两者均继续轮询原任务，无需重复提交。完成后读取 `result.output_text`、`result.video_reads`（起止秒数）和 `result.usage`。失败时状态为 `failed`，检查 `error.code` 和 `error.http_status`。HTTP 200 仅表示查询成功。不存在、过期或无权查看的任务返回 404。
 
 ```sh
 # request.json 使用下方同步请求的正文。每次新任务生成一个 ID，网络重试沿用相同 ID 和原始正文。
@@ -34,7 +34,12 @@ curl -fsS "$BASE_URL/v1/video/tasks/$TASK_ID" -H "Authorization: Bearer $SUB2_KE
 
 仅在 URL 功能开启、配置非空基础分组名单并接入 Redis 时注册接口。自动开放模式覆盖后续新建的 OpenAI 分组。按用户、Key 和分组隔离。结果从提交起保留 24 小时。同一 `Idempotency-Key`（最长 128 字节）和相同正文在记录有效期内复用任务，正文不同返回 409。不带此请求头会创建新任务。查询不重复推理，异步处理沿用同步计费。失败也可能产生部分用量。
 
-使用同一 Redis 的实例共享视频并发限制，默认全站 8、每组 2、每把 Key 2，仍受原有账号、用户和下载并发限制。单次执行预算 15 分钟，Redis 只存任务元数据、正文摘要和精简结果。提交后断网不影响处理。部署前等待正在运行的任务结束。进程意外终止时不自动重放付费请求，未写回的任务在 16 分钟后查询显示 `execution_interrupted`。Redis 数据丢失或提前淘汰会导致任务、结果和去重记录丢失。对暂存 `file_id`，等任务结束再删除。
+使用同一 Redis 的实例共享视频并发。默认全站 32、每组 16、每把 Key 8，仍受原有账号、用户、可用内存及上游服务限制。火山中转不占本机下载配额。签名 URL 的有效期要覆盖排队和传输。
+
+- 执行名额用满时，异步接口返回 HTTP 202、任务 ID、`status: queued` 和 `Retry-After: 5`。调度器每秒检查空位，优先执行最早符合条件的任务，跳过达到上限的分组和 Key。最多等 30 分钟，超时标记 `queue_timeout`。开始执行后单独计算 15 分钟处理预算，排队后启动的任务带 `started_at`，单位为 Unix 秒。
+- 等待上限为全站 256、单组 128、单 Key 64 个，待执行请求密文总计不超过 64 MiB。该预算只计算任务请求，不含视频文件。队列满时返回 HTTP 429、`video_queue_full` 和 `Retry-After: 5`，稍后使用原提交编号及正文重试。已受理任务的幂等重试不会重复排队。
+- Redis 只在排队期间保存加密的请求体和必要的来源信息，取出时删除。队列密钥从实例共用的 JWT 密钥派生，请保持一致。不会将 API Key 原文或 Cookie 写入队列。出队时复核用户、分组及 Key，再经过原来的鉴权和计费流程。变更密钥、撤销授权、链接过期可能导致排队任务失败。
+- URL 任务排队期间可由其他实例接手。旧的 `file_id` 文件在上传实例内存中保留 15 分钟，只由该实例执行，请等结果返回后再删除文件。部署前等已受理任务完成。执行中意外退出不会重复推理，执行开始约 16 分钟后会显示 `execution_interrupted`。Redis 数据丢失或提前淘汰会导致任务、结果和去重记录丢失。
 
 ## 自动开放给 OpenAI 分组
 
@@ -48,9 +53,9 @@ curl -fsS "$BASE_URL/v1/video/tasks/$TASK_ID" -H "Authorization: Bearer $SUB2_KE
 
 进入管理后台的 **视频任务**，路径为 `/admin/video-tasks`。需要启用视频 URL 且已连接 Redis。页面每 10 秒刷新一次，可以暂停。按状态、分组、任务 ID 片段或完整数字 Key ID 筛选。点击任务可以查看来源类别、提交时间、最后处理阶段、耗时、视频大小、用量和错误。详情不提供原视频、签名链接、Key 明文、问题或回答。同步请求的任务 ID 只用于运维查询，客户端仍使用原同步响应。
 
-- 统计范围为上线后最近 24 小时内最多 1,000 条新受理的任务及仍在运行的任务。已结束任务用于计算成功率和平均耗时。视频大小是已识别的原片大小，不是云流量账单。费用来自实际结算回写，暂未收到数据时显示横线。拒绝受理的请求不计入任务成功率。原来的异步任务查询不受新索引影响。
-- **并发设置** 支持全站上限、分组和 Key 默认值，以及按分组 ID 和 Key ID 单独覆盖。各值可设置为 1 到 8。每个请求同时受三层限制，覆盖只替换对应层的默认值。给渠道商绑定独立分组更方便统一限制多把 Key。恢复默认会删除单项覆盖。调整立即影响新请求，正在执行的请求不受影响。
-- 同步 `/v1/responses` 视频和异步 `/v1/video/tasks` 共用并发，异步内部调用只占一份。普通对话、单独的文件上传及任务查询不占用视频额度。满额返回 HTTP 429 及 `Retry-After: 5`。错误码依次为 `video_task_capacity`、`video_group_capacity`、`video_key_capacity`。不自动排队，建议使用相同请求和提交编号稍后重试。
+- 统计范围为上线后最近 24 小时内最多 1,000 条新受理的任务及仍在运行和排队的任务。已结束任务用于计算成功率和平均耗时。视频大小是已识别的原片大小，不是云流量账单。费用来自实际结算回写，暂未收到数据时显示横线。拒绝受理的请求不计入任务成功率。原来的异步任务查询不受新索引影响。
+- **并发设置** 支持全站上限、分组和 Key 默认值，以及按分组 ID 和 Key ID 单独覆盖。各值可设置为 1 到 32。每个请求同时受三层限制，覆盖只替换对应层的默认值。给渠道商绑定独立分组更方便统一限制多把 Key。恢复默认会删除单项覆盖。调整立即影响新请求，正在执行的请求不受影响。
+- 同步 `/v1/responses` 视频和异步 `/v1/video/tasks` 共用并发，异步内部调用只占一份。普通对话、上传和查询不占视频名额。同步接口满额仍返回 HTTP 429 及 `Retry-After: 5`，错误码为 `video_task_capacity`、`video_group_capacity` 或 `video_key_capacity`。
 - 规则持久保存在 Redis 的 `video:ops:v1:limits`，不设置过期时间。部署升级应保留 Redis 数据并启用持久化。清空或淘汰该配置会恢复默认值。Redis 不可用时新的视频请求会被拒绝，避免失去并发保护。异常退出时并发占用最长约 16 分钟后释放。监控不重放模型请求。
 - 仅管理端可访问 `GET /api/v1/admin/video-tasks` 和 `PUT /api/v1/admin/video-tasks/limits`，写入示例为 `{"scope":"groups","id":14,"limit":4}`。单项覆盖使用 `groups` 或 `keys`，恢复默认传 0。默认值使用 `global`、`group` 或 `key`，ID 为 0。不要填写密钥字符串。
 

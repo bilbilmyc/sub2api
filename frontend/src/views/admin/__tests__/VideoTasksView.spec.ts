@@ -89,11 +89,34 @@ describe('video task operations', () => {
       expect((w.get('input[type=number]').element as HTMLInputElement).value).toBe('39')
       const count = w.get('form').findAll('select')[1]
       expect((count.element as HTMLSelectElement).value).toBe('1')
+      expect(count.findAll('option')).toHaveLength(32)
       await count.setValue('2')
       await w.get('form').trigger('submit')
       await flushPromises()
       expect(setLimit).toHaveBeenCalledWith('keys', 39, 2)
       expect(w.find('form').exists()).toBe(false)
+    } finally {
+      w.unmount()
+    }
+  })
+  it('keeps waiting jobs out of occupancy and completion metrics', async () => {
+    vi.mocked(report).mockResolvedValue({
+      ...snapshot,
+      tasks: [
+        ...snapshot.tasks,
+        { ...snapshot.tasks[1], task_id: 'vt_wait', mode: 'async', status: 'queued', stage: 'queued' }
+      ]
+    })
+    const w = page()
+    try {
+      await flushPromises()
+      expect(w.text()).toContain('1 / 8')
+      expect(w.text()).toContain('1.0 s')
+      await w.findAll('button').find((b) => b.text() === '排队中 1')!.trigger('click')
+      expect(w.findAll('tbody tr')).toHaveLength(1)
+      await w.get('tbody tr td button').trigger('click')
+      expect(w.text()).toContain('排队耗时')
+      expect(w.text()).toContain('15.0 s')
     } finally {
       w.unmount()
     }

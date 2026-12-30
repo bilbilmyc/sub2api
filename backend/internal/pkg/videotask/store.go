@@ -1,4 +1,4 @@
-// Package videotask stores bounded video answers, never request bodies, keys or signed sources.
+// Package videotask keeps results separate from short-lived, encrypted queue payloads.
 package videotask
 
 import (
@@ -17,6 +17,7 @@ import (
 const (
 	Lifetime   = 24 * time.Hour
 	Timeout    = 15 * time.Minute
+	Queued     = "queued"
 	Processing = "processing"
 	Completed  = "completed"
 	Failed     = "failed"
@@ -36,6 +37,7 @@ type Task struct {
 	ID          string   `json:"task_id"`
 	Status      string   `json:"status"`
 	CreatedAt   int64    `json:"created_at"`
+	StartedAt   int64    `json:"started_at,omitempty"`
 	ExpiresAt   int64    `json:"expires_at"`
 	CompletedAt int64    `json:"completed_at,omitempty"`
 	Result      *Result  `json:"result,omitempty"`
@@ -71,11 +73,19 @@ func (s Store) load(ctx context.Context, storageKey string) (record, error) {
 	if err := json.Unmarshal(data, &r); err != nil {
 		return r, err
 	}
-	// Execution never survives a process crash. Don't queue or replay a possibly
+	if r.Status == Queued && time.Now().Unix() >= r.CreatedAt+int64(QueueTimeout/time.Second) {
+		r.Status, r.CompletedAt = Failed, r.CreatedAt+int64(QueueTimeout/time.Second)
+		r.Error = &Failure{"queue_timeout", 504}
+	}
+	started := r.StartedAt
+	if started == 0 {
+		started = r.CreatedAt
+	}
+	// Execution never survives a process crash. Don't replay a possibly
 	// billed inference. Give a timed-out worker a grace period for publishing.
-	if r.Status == Processing && time.Now().Unix() > r.CreatedAt+int64((Timeout+time.Minute)/time.Second) {
+	if r.Status == Processing && time.Now().Unix() > started+int64((Timeout+time.Minute)/time.Second) {
 		r.Status = Failed
-		r.CompletedAt = r.CreatedAt + int64(Timeout/time.Second)
+		r.CompletedAt = started + int64(Timeout/time.Second)
 		r.Error = &Failure{"execution_interrupted", 504}
 	}
 	return r, nil
@@ -105,6 +115,10 @@ func (s Store) Start(ctx context.Context, owner Owner, idem string, body []byte)
 }
 
 func (s Store) StartVideo(ctx context.Context, owner Owner, idem string, body []byte, info Info) (Task, *Lease, error) {
+	return s.start(ctx, owner, idem, body, info, nil, nil)
+}
+
+func (s Store) start(ctx context.Context, owner Owner, idem string, body []byte, info Info, queue *Queue, payload []byte) (Task, *Lease, error) {
 	random := uuid.New()
 	id := fmt.Sprintf("vt_%x", random[:])
 	if idem != "" {
@@ -122,7 +136,7 @@ func (s Store) StartVideo(ctx context.Context, owner Owner, idem string, body []
 		return Task{}, nil, err
 	}
 	lease := &Lease{store: s, key: storageKey, initial: raw, record: rec}
-	created, err := lease.admit(ctx, owner, info, now)
+	created, err := lease.admit(ctx, owner, info, now, queue, payload)
 	if err != nil {
 		return Task{}, nil, err
 	}
@@ -135,6 +149,9 @@ func (s Store) StartVideo(ctx context.Context, owner Owner, idem string, body []
 			return Task{}, nil, ErrConflict
 		}
 		return existing.Task, nil, nil
+	}
+	if lease.record.Status == Queued {
+		return lease.record.Task, nil, nil
 	}
 	return rec.Task, lease, nil
 }

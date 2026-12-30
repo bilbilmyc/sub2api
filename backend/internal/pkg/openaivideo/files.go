@@ -42,7 +42,7 @@ const (
 	// DefaultMaxActiveReads bounds the number of concurrent in-flight video_read
 	// inspection loops per instance so unpooled JSON/HTTP scratch allocations
 	// remain strictly bounded.
-	DefaultMaxActiveReads = 8
+	DefaultMaxActiveReads = 32
 	// DefaultTTL is how long an uploaded MP4 remains readable in memory.
 	DefaultTTL = 15 * time.Minute
 	// DefaultUploadTimeout bounds the total wall-clock read duration of one

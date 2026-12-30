@@ -31,9 +31,11 @@ type videoTasks struct {
 	downloader *openaivideo.Downloader
 	enabled    func(context.Context, *service.APIKey) bool
 	draining   func() bool
+	queue      *videotask.Queue
+	lookup     func(context.Context, int64) (*service.APIKey, error)
 }
 
-func RegisterVideoTaskRoutes(r *gin.Engine, gateway *handler.OpenAIGatewayHandler, auth middleware.APIKeyAuthMiddleware, cfg *config.Config, db *redis.Client) {
+func RegisterVideoTaskRoutes(r *gin.Engine, gateway *handler.OpenAIGatewayHandler, auth middleware.APIKeyAuthMiddleware, cfg *config.Config, db *redis.Client, keys *service.APIKeyService) {
 	g := cfg.Gateway
 	// A configured base policy is required even when public access is automatic.
 	if db == nil || gateway == nil || !g.CodexVideoURLEnabled || len(g.CodexVideoURLGroupIDs) == 0 {
@@ -44,7 +46,15 @@ func RegisterVideoTaskRoutes(r *gin.Engine, gateway *handler.OpenAIGatewayHandle
 	downloader.SetRelay(g.VideoRelay)
 	h := &videoTasks{store: videotask.Store{Redis: db}, gateway: r, downloader: downloader,
 		enabled: gateway.IsVideoReadBridgeEnabledForAPIKey, draining: drain.Draining}
+	var err error
+	h.queue, err = videotask.NewQueue(h.store, cfg.JWT.Secret)
+	if err != nil || keys == nil {
+		slog.Error("video queue unavailable: missing deployment secret or key service")
+		return
+	}
+	h.lookup = keys.GetByID
 	h.register(r, gin.HandlerFunc(auth))
+	go h.dispatch(context.Background())
 }
 
 func (h *videoTasks) register(r *gin.Engine, auth gin.HandlerFunc) {
@@ -97,7 +107,7 @@ func (h *videoTasks) get(c *gin.Context) {
 		taskError(c, 503, "task_store_unavailable")
 		return
 	}
-	if task.Status == videotask.Processing {
+	if task.Status == videotask.Processing || task.Status == videotask.Queued {
 		c.Header("Retry-After", "5")
 	}
 	c.JSON(http.StatusOK, task)
@@ -153,8 +163,14 @@ func (h *videoTasks) submit(c *gin.Context) {
 	req.Header.Set("Accept", "application/json")
 	req.RequestURI = req.URL.Path
 	req.Host, req.RemoteAddr, req.TLS = c.Request.Host, c.Request.RemoteAddr, c.Request.TLS
-	task, lease, err := h.store.StartVideo(ctx, owner, idem, body, videotask.Info{Model: gjson.GetBytes(body, "model").String(), Source: source.Kind()})
-	if videotask.IsCapacity(err) {
+	info := videotask.Info{Model: gjson.GetBytes(body, "model").String(), Source: source.Kind()}
+	payload, err := packVideoRequest(req, key.Key, body)
+	if err != nil {
+		taskError(c, 500, "invalid_task")
+		return
+	}
+	task, lease, err := h.queue.Submit(ctx, owner, idem, body, info, payload)
+	if errors.Is(err, videotask.ErrQueueFull) {
 		c.Header("Retry-After", "5")
 		taskError(c, 429, err.Error())
 		return
@@ -177,7 +193,7 @@ func (h *videoTasks) submit(c *gin.Context) {
 	}
 	url := videoTaskPath + "/" + task.ID
 	c.Header("Location", url)
-	if task.Status == videotask.Processing {
+	if task.Status == videotask.Processing || task.Status == videotask.Queued {
 		c.Header("Retry-After", "5")
 	}
 	c.JSON(http.StatusAccepted, gin.H{"task_id": task.ID, "status": task.Status, "poll_url": url, "expires_at": task.ExpiresAt})
@@ -230,6 +246,10 @@ func (h *videoTasks) execute(req *http.Request) (result *videotask.Result, failu
 
 func (h *videoTasks) run(req *http.Request, id string, lease *videotask.Lease) {
 	result, failure := h.execute(req)
+	publishVideoResult(id, lease, result, failure)
+}
+
+func publishVideoResult(id string, lease *videotask.Lease, result *videotask.Result, failure *videotask.Failure) {
 	// Only persistence is retried. Never repeat a possibly billed inference.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

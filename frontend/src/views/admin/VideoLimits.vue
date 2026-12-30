@@ -39,7 +39,7 @@
         <label class="text-sm"
           >{{ v('count') }}
           <select v-model.number="count" class="input mt-1">
-            <option v-for="n in 8" :key="n" :value="n">{{ n }}</option>
+            <option v-for="n in 32" :key="n" :value="n">{{ n }}</option>
           </select>
         </label>
       </div>

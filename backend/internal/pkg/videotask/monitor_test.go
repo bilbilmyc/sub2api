@@ -79,7 +79,7 @@ func TestVideoConcurrencyIsolation(t *testing.T) {
 	_, _, err = s.Start(ctx, owner, "", nil)
 	require.NoError(t, err)
 	require.ErrorIs(t, s.SetLimit(ctx, "global", 0, 0), ErrInvalidLimit)
-	require.ErrorIs(t, s.SetLimit(ctx, "group", 0, 9), ErrInvalidLimit)
+	require.ErrorIs(t, s.SetLimit(ctx, "group", 0, MaxConcurrent+1), ErrInvalidLimit)
 	require.ErrorIs(t, s.SetLimit(ctx, "keys", -1, 1), ErrInvalidLimit)
 }
 
@@ -99,7 +99,7 @@ func TestVideoConcurrencyAtomicAndCrashRecovery(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	require.Equal(t, int32(2), admitted.Load())
+	require.Equal(t, int32(DefaultGroup), admitted.Load())
 	db.FastForward(Timeout + 2*time.Minute)
 	_, _, err := s.Start(ctx, Owner{1, 1, 2}, "", nil)
 	require.NoError(t, err)

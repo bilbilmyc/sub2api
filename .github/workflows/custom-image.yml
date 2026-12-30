@@ -22,7 +22,7 @@ jobs:
       - name: Check source and derive a unique image tag
         run: |
           git merge-base --is-ancestor "$GITHUB_SHA" origin/custom
-          version="$(cat backend/cmd/server/VERSION)-ct.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}-${GITHUB_SHA:0:12}"
+          version="$(cat backend/cmd/server/VERSION)-ct.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "IMAGE=ghcr.io/$GITHUB_REPOSITORY:$version" >> "$GITHUB_ENV"
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4

@@ -249,7 +249,7 @@ const error = ref(false)
 const auto = ref(true)
 const search = ref('')
 const group = ref(0)
-const states = ['all', 'processing', 'completed', 'failed'] as const
+const states = ['all', 'queued', 'processing', 'completed', 'failed'] as const
 const state = ref<State | 'all'>('all')
 const selectedId = ref('')
 const limitEdit = ref<{ scope: Scope; id: number } | null>(null)
@@ -277,7 +277,7 @@ const matched = computed(() =>
   )
 )
 const counts = computed(() => {
-  const result = { all: matched.value.length, processing: 0, completed: 0, failed: 0 }
+  const result = { all: matched.value.length, queued: 0, processing: 0, completed: 0, failed: 0 }
   for (const row of matched.value) result[row.status]++
   return result
 })
@@ -303,7 +303,7 @@ const duration = (ms: number) => (Math.max(0, ms) / 1000).toFixed(1) + ' s'
 const elapsed = (row: VideoTask) => duration((row.finished_ms || data.value!.now_ms) - row.started_ms)
 const metrics = computed(() => {
   const rows = filtered.value
-  const done = rows.filter((r) => r.status !== 'processing')
+  const done = rows.filter((r) => r.status === 'completed' || r.status === 'failed')
   const billed = rows.filter((r) => r.cost != null)
   return [
     {
@@ -330,6 +330,9 @@ const details = (r: VideoTask) => [
   [v('model'), r.model || '—'],
   [v('sourceLabel'), v(r.source) + ' · ' + v(r.mode)],
   [v('stage'), v(r.stage)],
+  ...(r.running_ms || r.status === 'queued' || r.stage === 'queued'
+    ? [[v('waitTime'), duration((r.running_ms || r.finished_ms || data.value!.now_ms) - r.started_ms)]]
+    : []),
   [v('progress'), v(r.status)],
   [v('started'), day(r.started_ms) + ' ' + clock(r.started_ms)],
   [v('elapsed'), elapsed(r)],
@@ -409,6 +412,9 @@ th {
 .badge-state::before {
   content: '';
   @apply h-1.5 w-1.5 rounded-full bg-current;
+}
+.queued {
+  @apply bg-amber-50 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300;
 }
 .processing {
   @apply bg-sky-50 text-sky-700 dark:bg-sky-950/50 dark:text-sky-300;

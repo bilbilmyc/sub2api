@@ -1,7 +1,7 @@
 import { apiClient } from '../client'
 
 export type Scope = 'global' | 'group' | 'key' | 'groups' | 'keys'
-export type State = 'processing' | 'completed' | 'failed'
+export type State = 'queued' | 'processing' | 'completed' | 'failed'
 export interface VideoTask {
   task_id: string
   group_id: number
@@ -12,6 +12,7 @@ export interface VideoTask {
   status: State
   stage: string
   started_ms: number
+  running_ms?: number
   finished_ms?: number
   tokens: number
   cost: number | null

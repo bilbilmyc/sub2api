@@ -38,7 +38,7 @@ func taskRouterWithRelay(t *testing.T, respond gin.HandlerFunc, relay *videorela
 	auth := func(c *gin.Context) {
 		id, group := int64(31), int64(14)
 		platform := service.PlatformOpenAI
-		switch c.GetHeader("Authorization") {
+		switch strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ") {
 		case "composite":
 			platform = service.PlatformComposite
 		case "anthropic":
@@ -56,7 +56,7 @@ func taskRouterWithRelay(t *testing.T, respond gin.HandlerFunc, relay *videorela
 			c.AbortWithStatus(401)
 			return
 		}
-		c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{ID: id, UserID: 10, GroupID: &group, Group: &service.Group{ID: group, Platform: platform}})
+		c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{ID: id, UserID: 10, Key: "owner", Status: service.StatusActive, GroupID: &group, Group: &service.Group{ID: group, Platform: platform}})
 	}
 	r.POST("/v1/responses", auth, func(c *gin.Context) {
 		if checkVideoTaskOwner(c) {
@@ -67,7 +67,17 @@ func taskRouterWithRelay(t *testing.T, respond gin.HandlerFunc, relay *videorela
 		downloader: openaivideo.NewDownloader([]string{"cdn.example.org"}, []int64{14}, ""),
 		enabled:    func(context.Context, *service.APIKey) bool { return true }}
 	h.downloader.SetRelay(relay)
+	q, err := videotask.NewQueue(h.store, strings.Repeat("x", 32))
+	require.NoError(t, err)
+	h.queue = q
+	h.lookup = func(context.Context, int64) (*service.APIKey, error) {
+		gid := int64(14)
+		return &service.APIKey{ID: 31, UserID: 10, Key: "owner", Status: service.StatusActive, GroupID: &gid, Group: &service.Group{ID: 14, Platform: service.PlatformOpenAI}}, nil
+	}
 	h.register(r, auth)
+	runCtx, stop := context.WithCancel(t.Context())
+	t.Cleanup(stop)
+	go h.dispatch(runCtx)
 	return r, db
 }
 func taskRequest(r http.Handler, auth, path, body, idem string) *httptest.ResponseRecorder {
@@ -196,4 +206,50 @@ func TestVideoTaskAutomaticOpenAIGroups(t *testing.T) {
 			return gjson.Get(taskRequest(r, tc.auth, loc, "", "").Body.String(), "result.output_text").String() == "verified"
 		}, 3*time.Second, 10*time.Millisecond)
 	}
+}
+
+func TestVideoTaskQueueDispatchAfterDisconnect(t *testing.T) {
+	gate := make(chan struct{})
+	var calls atomic.Int32
+	r, db := taskRouter(t, func(c *gin.Context) {
+		i := calls.Add(1)
+		if i == 1 {
+			select {
+			case <-gate:
+			case <-time.After(6 * time.Second):
+				t.Error("blocked")
+			}
+		}
+		if i == 2 {
+			body, _ := io.ReadAll(c.Request.Body)
+			if string(body) != asyncVideoBody || c.GetHeader("Authorization") != "Bearer owner" || c.GetHeader("Idempotency-Key") != "" || videotask.Tracking(c.Request.Context()) == nil {
+				t.Error("invalid promoted request")
+			}
+		}
+		c.Data(200, "application/json", []byte(`{"status":"completed","output":[{"type":"video_read_call","status":"completed","start_seconds":0,"end_seconds":1},{"type":"message","content":[{"type":"output_text","text":"queued answer"}]}]}`))
+	})
+	db.HSet("video:ops:v1:limits", "groups:14", "1")
+	post := func(id string) *httptest.ResponseRecorder {
+		return taskRequest(r, "owner", videoTaskPath, asyncVideoBody, id)
+	}
+	first := post("first")
+	require.Equal(t, 202, first.Code)
+	second := post("second")
+	require.Equal(t, 202, second.Code)
+	require.Equal(t, "queued", gjson.Get(second.Body.String(), "status").String())
+	require.Equal(t, "5", second.Header().Get("Retry-After"))
+	path := second.Header().Get("Location")
+	require.Equal(t, path, post("second").Header().Get("Location"))
+	require.Equal(t, 404, taskRequest(r, "other", path, "", "").Code)
+	poll := taskRequest(r, "owner", path, "", "")
+	require.Equal(t, "queued", gjson.Get(poll.Body.String(), "status").String())
+	require.Equal(t, "5", poll.Header().Get("Retry-After"))
+	require.Eventually(t, func() bool { return calls.Load() == 1 }, time.Second, 10*time.Millisecond)
+	close(gate)
+	require.Eventually(t, func() bool {
+		result := taskRequest(r, "owner", path, "", "").Body.String()
+		return gjson.Get(result, "result.output_text").String() == "queued answer" && gjson.Get(result, "started_at").Int() > 0
+	}, 5*time.Second, 20*time.Millisecond)
+	require.Equal(t, path, post("second").Header().Get("Location"))
+	require.Equal(t, int32(2), calls.Load())
 }
