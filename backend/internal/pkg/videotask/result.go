@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-// Project only answer text, time ranges and numerical usage. Upstream response
+// Project only answer text, sampling metadata and numerical usage. Upstream response
 // objects may also contain request metadata, media or encrypted reasoning.
 type Result struct {
 	Text  string `json:"output_text"`
@@ -13,9 +13,18 @@ type Result struct {
 	Usage Usage  `json:"usage"`
 }
 
+// Frames contains only numeric sampling metadata from a completed read.
+type Frames struct {
+	FPS          float64    `json:"fps"`
+	RequestedFPS float64    `json:"requested_fps,omitempty"`
+	Count        int        `json:"count"`
+	Batches      []Sampling `json:"batches,omitempty"`
+}
+
 type Read struct {
-	Start float64 `json:"start_seconds"`
-	End   float64 `json:"end_seconds"`
+	Frames *Frames `json:"frames,omitempty"`
+	Start  float64 `json:"start_seconds"`
+	End    float64 `json:"end_seconds"`
 }
 
 type Usage struct {

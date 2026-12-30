@@ -324,12 +324,23 @@ const metrics = computed(() => {
     { label: 'cost', value: price(billed.length ? billed.reduce((n, r) => n + (r.cost ?? 0), 0) : null) }
   ]
 })
+const samplingDetails = (s: VideoTask['sampling']) => {
+  if (!s) return []
+  const format = (n: number) => Number(n.toFixed(4))
+  return [
+    [v('frameTotal'), `${s.total} / ${s.batch}`],
+    [v('frameWindow'), `${format(s.start_seconds)}–${format(s.end_seconds)} s`],
+    [v('frameFPS'), `${format(s.requested_fps)} / ${format(s.fps)} FPS`],
+    [v('frameCount'), `${s.count} / ${s.planned}`]
+  ]
+}
 const details = (r: VideoTask) => [
   [v('groupName'), name(r.group_id) + ' · #' + r.group_id],
   ['Key ID', String(r.key_id)],
   [v('model'), r.model || '—'],
   [v('sourceLabel'), v(r.source) + ' · ' + v(r.mode)],
   [v('stage'), v(r.stage)],
+  ...samplingDetails(r.sampling),
   ...(r.running_ms || r.status === 'queued' || r.stage === 'queued'
     ? [[v('waitTime'), duration((r.running_ms || r.finished_ms || data.value!.now_ms) - r.started_ms)]]
     : []),

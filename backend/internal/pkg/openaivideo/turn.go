@@ -6,13 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"math"
-	"net/http"
 	"slices"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/videotask"
 )
 
 type (
@@ -183,6 +184,9 @@ func Reference(body []byte) (string, bool, error) {
 	if incVal := root.Get("include"); incVal.Exists() && incVal.Type != ojson.Null && !incVal.IsArray() {
 		invalid = true
 	}
+	if fps := root.Get("tools.0.sampling_fps"); fps.Exists() && (fps.Type != ojson.Number || !(fps.Float() >= 0.01 && fps.Float() <= maxFPS)) {
+		return "", true, errors.New("video_read sampling_fps must be between 0.01 and 60")
+	}
 	if len(body) > maxVideoRequestBodyBytes || invalid || id == "" || len(tools) != 1 ||
 		tools[0].Get("type").String() != "video_read" || tools[0].Get("execution").String() != "server" ||
 		root.Get("previous_response_id").String() != "" || root.Get("conversation").Exists() ||
@@ -247,7 +251,7 @@ const (
 	// single server-side video_read request (up to 4 video_read calls + 1 final answer).
 	MaxInferenceTurns = 5
 
-	readerToolDefinition = `[{"type":"function","name":"video_read","description":"Inspect the attached video in seconds [start,end), frames only. Start at 0. At most 12 frames per call, 4 calls total. Choose fps for the window. Shorter results may indicate the end.","strict":true,"parameters":{"type":"object","properties":{"start":{"type":"number"},"end":{"type":"number"},"fps":{"type":"number"}},"required":["start","end","fps"],"additionalProperties":false}}]`
+	readerToolDefinition = `[{"type":"function","name":"video_read","description":"Inspect the attached video in seconds [start,end), frames only. Start at 0. Use up to 4 sequential calls. Cover the relevant time range. Choose 0.01 to 60 fps. Use 30 or 60 fps for brief fast motion, fewer for slow or long scenes. The server batches frames and may lower fps to fit the budget. Follow the returned time ranges.","strict":true,"parameters":{"type":"object","properties":{"start":{"type":"number"},"end":{"type":"number"},"fps":{"type":"number"}},"required":["start","end","fps"],"additionalProperties":false}}]`
 )
 
 // Turn binds the upstream video upload and all extracted frames to one sequence
@@ -346,10 +350,14 @@ func Run(ctx context.Context, body []byte, v Viewer, infer func([]byte, *Turn) (
 	if err := ensureDocReasoningInclude(doc); err != nil {
 		return nil, err
 	}
+	samples := sampler{target: ojson.GetBytesNoCopy(body, "tools.0.sampling_fps").Float()}
 	turn := &Turn{viewer: v}
 	defer func() {
 		if errRun != nil {
 			errRun = VideoFailure(ctx, errRun)
+			if code := FailureCode(errRun); code != "" {
+				slog.WarnContext(ctx, "video processing failed", "task_id", videotask.TaskID(ctx), "code", code, "batches", samples.batches, "frames", samples.count)
+			}
 		}
 	}()
 
@@ -357,7 +365,7 @@ func Run(ctx context.Context, body []byte, v Viewer, infer func([]byte, *Turn) (
 	// cached_tokens and reasoning_tokens, across all inference rounds.
 	totals := map[string]int64{}
 	var reads []map[string]any
-	var frameBytes int
+
 	for round := 0; round < MaxInferenceTurns; round++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -381,6 +389,9 @@ func Run(ctx context.Context, body []byte, v Viewer, infer func([]byte, *Turn) (
 			_ = workingLease.SetTurnPayloadBytes(0)
 		}
 		if errInfer != nil {
+			if turn.Uploaded() {
+				return nil, videoFailure(ctx, errInfer, "video_inference_failed")
+			}
 			return nil, errInfer
 		}
 		if turn.ref == "" {
@@ -390,7 +401,7 @@ func Run(ctx context.Context, body []byte, v Viewer, infer func([]byte, *Turn) (
 		accumulateUsageLeaves("", result.Get("usage"), totals, 0)
 		turnStatus := strings.ToLower(strings.TrimSpace(result.Get("status").String()))
 		if !result.IsObject() || result.Get("error").IsObject() || turnStatus == "failed" || turnStatus == "cancelled" || turnStatus == "canceled" || !result.Get("output").IsArray() {
-			return nil, NewPostUploadStatusError(http.StatusBadGateway)
+			return nil, NewModelResponseError()
 		}
 
 		var call ojson.Result
@@ -399,19 +410,19 @@ func Run(ctx context.Context, body []byte, v Viewer, infer func([]byte, *Turn) (
 				continue
 			}
 			if call.Exists() || item.Get("name").String() != "video_read" {
-				return nil, NewPostUploadStatusError(http.StatusBadGateway)
+				return nil, postUploadFailure("video_tool_protocol")
 			}
 			call = item
 		}
 		if !call.Exists() {
 			if round == 0 || !result.Get("output").IsArray() {
-				return nil, NewPostUploadStatusError(http.StatusBadGateway)
+				return nil, postUploadFailure("video_tool_missing")
 			}
 			if errTerm := validateTerminalTurnResponse(result); errTerm != nil {
 				return nil, errTerm
 			}
 			if workingLease != nil {
-				finalEstimate := int64(len(response)) + int64(len(reads)*256) + 512
+				finalEstimate := int64(len(response)) + int64(len(reads)*384+samples.batches*320) + 512
 				if err := workingLease.SetTurnPayloadBytes(finalEstimate); err != nil {
 					return nil, err
 				}
@@ -454,45 +465,39 @@ func Run(ctx context.Context, body []byte, v Viewer, infer func([]byte, *Turn) (
 
 		callStatus := strings.ToLower(strings.TrimSpace(call.Get("status").String()))
 		if turnStatus == "incomplete" || callStatus == "incomplete" || callStatus == "failed" || callStatus == "cancelled" || callStatus == "canceled" {
-			return nil, NewPostUploadStatusError(http.StatusBadGateway)
+			return nil, postUploadFailure("video_tool_protocol")
 		}
 		rawArgs := []byte(call.Get("arguments").String())
 		if !ojson.ValidBytes(rawArgs) {
-			return nil, NewPostUploadStatusError(http.StatusBadGateway)
+			return nil, postUploadFailure("video_tool_arguments")
 		}
 		args := ojson.ParseBytes(rawArgs)
 		start, end, fps := args.Get("start").Float(), args.Get("end").Float(), args.Get("fps").Float()
 		callID := call.Get("call_id").String()
-		if round == MaxInferenceTurns-1 || callID == "" || args.Get("start").Type != ojson.Number ||
+		if round == MaxInferenceTurns-1 || samples.exhausted() {
+			return nil, postUploadFailure("video_tool_limit")
+		}
+		if callID == "" || args.Get("start").Type != ojson.Number ||
 			args.Get("end").Type != ojson.Number || args.Get("fps").Type != ojson.Number ||
-			!(start >= 0 && start < end && end <= 36000 && fps >= 0.01 && fps <= 60 && math.Ceil((end-start)*fps-1e-9) <= 12) {
-			return nil, NewPostUploadStatusError(http.StatusBadGateway)
+			!(start >= 0 && start < end && end <= 36000 && fps >= 0.01) || math.IsInf(fps, 0) {
+			slog.WarnContext(ctx, "video tool arguments rejected", "task_id", videotask.TaskID(ctx),
+				"round", round+1, "start_seconds", start, "end_seconds", end, "requested_fps", fps)
+			return nil, postUploadFailure("video_tool_arguments")
 		}
-		remainingBudget := DefaultMaxTurnFrameBytes - frameBytes
-		if remainingBudget <= 0 {
-			return nil, NewFrameBudgetExceededError()
-		}
-		images, errView := v.View(WithFrameByteBudget(ctx, remainingBudget), turn.ref, start, end, fps)
-		if round > 0 && len(turn.frames) > 0 && errors.Is(errView, ErrNoVideoFrames) {
-			images = nil
-			errView = nil
-		}
-		if errView != nil || len(images) > 12 || (len(images) == 0 && (round == 0 || len(turn.frames) == 0)) {
-			return nil, VideoFailure(ctx, errView)
+		videotask.Stage(ctx, "sampling", 0)
+		images, sampled, errView := samples.sample(ctx, v, turn.ref, start, end, fps)
+		if errView != nil {
+			return nil, errView
 		}
 		parts := make([]map[string]string, 0, len(images))
 		var batchFrameBytes int64
 		for _, img := range images {
-			frameBytes += len(img)
 			batchFrameBytes += int64(len(img))
-			if frameBytes > DefaultMaxTurnFrameBytes {
-				return nil, NewFrameBudgetExceededError()
-			}
 			parts = append(parts, map[string]string{"type": "input_image", "image_url": img})
 		}
 		if len(images) > 0 {
 			if workingLease != nil {
-				if err := workingLease.EnsureFramesRetained(int64(frameBytes)); err != nil {
+				if err := workingLease.EnsureFramesRetained(int64(samples.bytes)); err != nil {
 					return nil, err
 				}
 			}
@@ -502,10 +507,12 @@ func Run(ctx context.Context, body []byte, v Viewer, infer func([]byte, *Turn) (
 				}
 			}
 		}
-		callOutputMsg := fmt.Sprintf("%d frames follow in order for [%g, %g) seconds at %g fps. %d further reads available.", len(images), start, end, fps, MaxInferenceTurns-2-round)
-		if len(images) == 0 {
-			callOutputMsg = fmt.Sprintf("0 frames returned for [%g, %g) seconds at %g fps (end of video reached). %d further reads available.", start, end, fps, MaxInferenceTurns-2-round)
+		videotask.Stage(ctx, "analyzing", 0)
+		left := min(MaxInferenceTurns-2-round, maxBatches-samples.batches)
+		if samples.exhausted() {
+			left = 0
 		}
+		callOutputMsg := frameMessage(sampled, start, end, left)
 		var replayItemsBytes int64
 		outputItems := result.Get("output").Array()
 		for _, item := range outputItems {
@@ -535,7 +542,7 @@ func Run(ctx context.Context, body []byte, v Viewer, infer func([]byte, *Turn) (
 			"start_seconds": start,
 			"end_seconds":   end,
 			"modalities":    []string{"frames"},
-			"frames":        map[string]any{"fps": fps},
+			"frames":        sampled,
 		})
 		// Replay the completed turn in order under store=false: strip upstream
 		// item IDs and keep reasoning items only when encrypted_content is present.
@@ -564,14 +571,14 @@ func Run(ctx context.Context, body []byte, v Viewer, infer func([]byte, *Turn) (
 			}
 		}
 		choice := "auto"
-		if round == MaxInferenceTurns-2 {
+		if left == 0 {
 			choice = "none"
 		}
 		if err := doc.Set("tool_choice", choice); err != nil {
 			return nil, err
 		}
 	}
-	return nil, NewPostUploadStatusError(http.StatusBadGateway)
+	return nil, NewModelResponseError()
 }
 
 const maxUsageAggregationDepth = 8
@@ -595,20 +602,20 @@ func restoreFinalResponseRequestSettings(final *ojson.Doc, body []byte, _ ojson.
 
 func validateTerminalTurnResponse(result ojson.Result) error {
 	if result.Get("error").IsObject() {
-		return NewPostUploadStatusError(http.StatusBadGateway)
+		return NewModelResponseError()
 	}
 	status := strings.ToLower(strings.TrimSpace(result.Get("status").String()))
 	switch status {
 	case "failed", "cancelled", "canceled":
-		return NewPostUploadStatusError(http.StatusBadGateway)
+		return NewModelResponseError()
 	case "incomplete":
 		if len(result.Get("output").Array()) > 0 || result.Get("incomplete_details").IsObject() || hasPositiveUsageLeaf(result.Get("usage"), 0) {
 			return nil
 		}
-		return NewPostUploadStatusError(http.StatusBadGateway)
+		return NewModelResponseError()
 	default:
 		if !outputHasVisibleProduct(result.Get("output")) {
-			return NewPostUploadStatusError(http.StatusBadGateway)
+			return NewModelResponseError()
 		}
 		return nil
 	}

@@ -1831,6 +1831,7 @@ func TestGatewayVideoReadCompositeDeleteBypassDoesNotBreakCustomVoicesAndInfligh
 		require.Equal(t, http.StatusBadGateway, w.Code, "%s", w.Body.String())
 		require.Equal(t, "upstream_error", gjson.GetBytes(w.Body.Bytes(), "error.type").String())
 		require.Equal(t, "Video upstream request failed", gjson.GetBytes(w.Body.Bytes(), "error.message").String())
+		require.Equal(t, "video_tool_missing", gjson.GetBytes(w.Body.Bytes(), "error.code").String())
 	})
 }
 

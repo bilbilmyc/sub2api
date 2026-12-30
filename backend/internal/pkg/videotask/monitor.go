@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -44,23 +45,37 @@ type Limits struct {
 	Groups map[int64]int `json:"groups"`
 	Keys   map[int64]int `json:"keys"`
 }
+
+// Sampling is a numeric snapshot of the last batch, never a URL or frame.
+type Sampling struct {
+	Start        float64 `json:"start_seconds"`
+	End          float64 `json:"end_seconds"`
+	RequestedFPS float64 `json:"requested_fps"`
+	FPS          float64 `json:"fps"`
+	Planned      int     `json:"planned"`
+	Count        int     `json:"count"`
+	Total        int     `json:"total"`
+	Batch        int     `json:"batch"`
+}
+
 type Entry struct {
-	ID       string   `json:"task_id"`
-	GroupID  int64    `json:"group_id"`
-	KeyID    int64    `json:"key_id"`
-	Mode     string   `json:"mode"`
-	Model    string   `json:"model"`
-	Source   string   `json:"source"`
-	Status   string   `json:"status"`
-	Stage    string   `json:"stage"`
-	Bytes    int64    `json:"bytes"`
-	Tokens   int64    `json:"tokens"`
-	Cost     *float64 `json:"cost"`
-	Started  int64    `json:"started_ms"`
-	Running  int64    `json:"running_ms,omitempty"`
-	Finished int64    `json:"finished_ms,omitempty"`
-	Error    string   `json:"error,omitempty"`
-	HTTP     int64    `json:"http_status,omitempty"`
+	Sampling *Sampling `json:"sampling,omitempty"`
+	ID       string    `json:"task_id"`
+	GroupID  int64     `json:"group_id"`
+	KeyID    int64     `json:"key_id"`
+	Mode     string    `json:"mode"`
+	Model    string    `json:"model"`
+	Source   string    `json:"source"`
+	Status   string    `json:"status"`
+	Stage    string    `json:"stage"`
+	Bytes    int64     `json:"bytes"`
+	Tokens   int64     `json:"tokens"`
+	Cost     *float64  `json:"cost"`
+	Started  int64     `json:"started_ms"`
+	Running  int64     `json:"running_ms,omitempty"`
+	Finished int64     `json:"finished_ms,omitempty"`
+	Error    string    `json:"error,omitempty"`
+	HTTP     int64     `json:"http_status,omitempty"`
 }
 type Report struct {
 	Limits Limits  `json:"limits"`
@@ -227,13 +242,20 @@ func (l *Lease) admit(ctx context.Context, owner Owner, info Info, now time.Time
 // Tracker is internal request context only. It carries neither the video URL
 // nor credentials and can outlive inference while the normal billing worker runs.
 type Tracker struct {
-	store Store
-	token string
+	diagnosis atomic.Pointer[Failure]
+	store     Store
+	token     string
 }
 type trackerKey struct{}
+type taskIDKey struct{}
+
+func TaskID(ctx context.Context) string {
+	id, _ := ctx.Value(taskIDKey{}).(string)
+	return id
+}
 
 func (l *Lease) Context(ctx context.Context) context.Context {
-	return context.WithValue(ctx, trackerKey{}, l.tracker)
+	return context.WithValue(context.WithValue(ctx, taskIDKey{}, l.record.ID), trackerKey{}, l.tracker)
 }
 func Tracking(ctx context.Context) *Tracker {
 	if ctx == nil {
@@ -263,6 +285,23 @@ func Stage(ctx context.Context, stage string, size int64) {
 		}
 	}
 }
+
+// Diagnose accepts only a locally constructed, sanitized video failure. Keep
+// the diagnosis in-process until the normal atomic result publication.
+func Diagnose(ctx context.Context, status int, code string) {
+	if t := Tracking(ctx); t != nil && code != "" {
+		t.diagnosis.Store(&Failure{Code: code, HTTPStatus: status})
+	}
+}
+
+func RecordSampling(ctx context.Context, sample Sampling) {
+	if t := Tracking(ctx); t != nil {
+		if raw, err := json.Marshal(sample); err == nil {
+			t.update("stage", "sampling", "sampling", string(raw))
+		}
+	}
+}
+
 func (t *Tracker) Billed(tokens int, cost float64) {
 	if t != nil {
 		t.update("tokens", tokens, "cost", cost)
@@ -310,6 +349,12 @@ func (s Store) Report(ctx context.Context) (Report, error) {
 			Model: m["model"], Source: m["source"], Status: m["status"], Stage: m["stage"],
 			Bytes: value("bytes"), Tokens: value("tokens"), Started: value("started_ms"), Running: value("running_ms"), Finished: value("finished_ms"),
 			Error: m["error"], HTTP: value("http_status")}
+		if raw := m["sampling"]; raw != "" {
+			var sample Sampling
+			if json.Unmarshal([]byte(raw), &sample) == nil {
+				item.Sampling = &sample
+			}
+		}
 		if cost, err := strconv.ParseFloat(m["cost"], 64); err == nil {
 			item.Cost = &cost
 		}

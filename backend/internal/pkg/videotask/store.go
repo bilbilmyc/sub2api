@@ -176,6 +176,9 @@ func (l *Lease) Finish(ctx context.Context, result *Result, failure *Failure) er
 	r.Status = Completed
 	if failure != nil {
 		r.Status = Failed
+		if detail := l.tracker.diagnosis.Load(); detail != nil && detail.HTTPStatus == failure.HTTPStatus {
+			failure = detail
+		}
 		result = nil
 	}
 	r.Result, r.Error = result, failure

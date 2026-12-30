@@ -18,6 +18,7 @@ import (
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/videotask"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -848,6 +849,10 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 		return nil, s.writeOpenAIVideoLocalError(c, http.StatusUnprocessableEntity, "invalid_request_error", "TOS relay requires an OpenAI OAuth account", openaivideo.ErrUnsupported)
 	}
 	if account.Type == AccountTypeAPIKey {
+		if gjson.GetBytes(body, "tools.0.sampling_fps").Exists() {
+			err := openaivideo.NewTurnError("sampling_fps requires the OAuth video bridge")
+			return nil, s.writeOpenAIVideoLocalError(c, http.StatusUnprocessableEntity, "invalid_request_error", err.Error(), err)
+		}
 		return s.forwardOpenAIAPIKeyVideoRead(ctx, c, account, body, startTime)
 	}
 
@@ -1987,7 +1992,7 @@ func (s *OpenAIGatewayService) extractOpenAIVideoTurnResponseJSON(
 			if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, false, terminalType, terminalPayload, msg, mappedModel); failoverErr != nil {
 				return nil, failedUsage, hasFailedUsage, observedTier, openaivideo.NewPostUploadStatusError(failoverErr.StatusCode)
 			}
-			return nil, failedUsage, hasFailedUsage, observedTier, openaivideo.NewPostUploadStatusError(http.StatusBadGateway)
+			return nil, failedUsage, hasFailedUsage, observedTier, openaivideo.NewModelResponseError()
 		}
 		finalResponse, ok := extractCodexFinalResponse(bodyText)
 		if !ok && terminalOK {
@@ -1995,7 +2000,7 @@ func (s *OpenAIGatewayService) extractOpenAIVideoTurnResponseJSON(
 		}
 		if !ok {
 			commitSSEObservation(hasSSEUsage && openAIUsageHasBillableTokens(sseUsage))
-			return nil, sseUsage, hasSSEUsage, observedTier, openaivideo.NewPostUploadStatusError(http.StatusBadGateway)
+			return nil, sseUsage, hasSSEUsage, observedTier, openaivideo.NewModelResponseError()
 		}
 		termUsage, hasTermUsage := extractOpenAIUsageFromJSONBytes(finalResponse)
 		if (!hasTermUsage || !openAIUsageHasBillableTokens(termUsage)) && hasSSEUsage {
@@ -2023,7 +2028,7 @@ func (s *OpenAIGatewayService) extractOpenAIVideoTurnResponseJSON(
 	}
 
 	if !gjson.ValidBytes(rawBody) {
-		return nil, OpenAIUsage{}, false, "", openaivideo.NewPostUploadStatusError(http.StatusBadGateway)
+		return nil, OpenAIUsage{}, false, "", openaivideo.NewModelResponseError()
 	}
 	evType := strings.TrimSpace(gjson.GetBytes(rawBody, "type").String())
 	turnObserver.ObserveOpenAI(rawBody, evType)
@@ -2060,13 +2065,15 @@ func (s *OpenAIGatewayService) writeOpenAIVideoLocalError(
 	cause error,
 ) error {
 	if c != nil && c.Writer != nil && !c.Writer.Written() {
+		payload := gin.H{"type": errType, "message": message}
+		if code := openaivideo.FailureCode(cause); code != "" {
+			payload["code"] = code
+			if c.Request != nil {
+				videotask.Diagnose(c.Request.Context(), status, code)
+			}
+		}
 		MarkResponseCommitted(c)
-		c.JSON(status, gin.H{
-			"error": gin.H{
-				"type":    errType,
-				"message": message,
-			},
-		})
+		c.JSON(status, gin.H{"error": payload})
 	}
 	if cause != nil {
 		return cause
@@ -2090,7 +2097,7 @@ func (s *OpenAIGatewayService) writeOpenAIVideoPostUploadFailure(c *gin.Context,
 		return s.writeOpenAIVideoLocalError(c, turnErr.StatusCode(), "invalid_request_error", turnErr.Error(), turnErr)
 	}
 	if statusErr, ok := errors.AsType[openaivideo.UpstreamStatusError](err); ok {
-		setOpsUpstreamError(c, statusErr.StatusCode(), statusErr.Error(), "")
+		setOpsUpstreamError(c, statusErr.StatusCode(), statusErr.Error(), openaivideo.FailureCode(statusErr))
 		switch statusErr.StatusCode() {
 		case http.StatusRequestEntityTooLarge:
 			return s.writeOpenAIVideoLocalError(c, http.StatusRequestEntityTooLarge, "file_too_large", "Video size rejected by the upload service", statusErr)

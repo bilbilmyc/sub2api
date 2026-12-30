@@ -13,6 +13,7 @@ import (
 // may fail over to another credential. Once the blob upload begins, any failure
 // is bound to the current request and must never replay onto another account.
 type UpstreamStatusError struct {
+	diagnostic   string
 	code         int
 	beforeUpload bool
 	headers      http.Header
@@ -41,6 +42,43 @@ func NewPostUploadStatusError(code int) UpstreamStatusError {
 		code:         code,
 		beforeUpload: false,
 	}
+}
+
+// Keep the public HTTP mapping stable. Only locally assigned codes, never
+// raw model arguments or tool error strings, may reach logs and task records.
+func postUploadFailure(code string) UpstreamStatusError {
+	return UpstreamStatusError{code: http.StatusBadGateway, diagnostic: code}
+}
+
+// NewModelResponseError marks failed or malformed inference envelopes, even
+// when the HTTP status for the stream was successful.
+func NewModelResponseError() UpstreamStatusError {
+	return postUploadFailure("video_model_response")
+}
+
+// FailureCode returns a stable diagnostic for the response and dashboard.
+func FailureCode(err error) string {
+	if status, ok := errors.AsType[UpstreamStatusError](err); ok {
+		if status.diagnostic != "" {
+			return status.diagnostic
+		}
+		switch status.code {
+		case http.StatusBadRequest, http.StatusUnprocessableEntity, http.StatusTooManyRequests, http.StatusInsufficientStorage, http.StatusRequestEntityTooLarge:
+			return ""
+		default:
+			return "video_upstream_error"
+		}
+	}
+	if local, ok := errors.AsType[TurnError](err); ok && local == NewFrameBudgetExceededError() {
+		return "video_frame_budget"
+	}
+	if _, ok := errors.AsType[MemoryLimitError](err); ok {
+		return "video_memory_limit"
+	}
+	if errors.Is(err, ErrVideoToolUnsupported) {
+		return "video_tool_unsupported"
+	}
+	return ""
 }
 
 func (e UpstreamStatusError) StatusCode() int              { return e.code }
@@ -165,6 +203,10 @@ func IsAccountNeutralError(err error) bool {
 // VideoFailure normalizes errors returned from upload, frame inspection, or
 // inference turns while preserving context cancellation and typed boundaries.
 func VideoFailure(ctx context.Context, err error) error {
+	return videoFailure(ctx, err, "")
+}
+
+func videoFailure(ctx context.Context, err error, fallback string) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -191,5 +233,5 @@ func VideoFailure(ctx context.Context, err error) error {
 			return NewPostUploadStatusError(code)
 		}
 	}
-	return NewPostUploadStatusError(http.StatusBadGateway)
+	return postUploadFailure(fallback)
 }

@@ -121,6 +121,31 @@ describe('video task operations', () => {
       w.unmount()
     }
   })
+  it('shows the last sampling window and the specific failure code', async () => {
+    vi.mocked(report).mockResolvedValue({
+      ...snapshot,
+      tasks: [{
+        ...snapshot.tasks[0], stage: 'sampling', error: 'video_frame_read_failed', http_status: 502,
+        sampling: {
+          start_seconds: 0.4, end_seconds: 0.8, requested_fps: 60, fps: 30,
+          planned: 12, count: 0, total: 12, batch: 2
+        }
+      }]
+    })
+    const w = page()
+    try {
+      await flushPromises()
+      await w.get('tbody tr td button').trigger('click')
+      expect(w.text()).toContain('抽帧工具调用失败')
+      expect(w.text()).toContain('502 video_frame_read_failed')
+      expect(w.text()).toContain('0.4–0.8 s')
+      expect(w.text()).toContain('60 / 30 FPS')
+      expect(w.text()).toContain('0 / 12')
+      expect(w.text()).toContain('12 / 2')
+    } finally {
+      w.unmount()
+    }
+  })
   it('shows a recoverable error without inventing empty statistics', async () => {
     vi.mocked(report).mockRejectedValueOnce(new Error('offline'))
     const w = page()

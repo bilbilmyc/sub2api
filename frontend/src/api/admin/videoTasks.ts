@@ -11,6 +11,16 @@ export interface VideoTask {
   mode: 'sync' | 'async'
   status: State
   stage: string
+  sampling?: {
+    start_seconds: number
+    end_seconds: number
+    requested_fps: number
+    fps: number
+    planned: number
+    count: number
+    total: number
+    batch: number
+  }
   started_ms: number
   running_ms?: number
   finished_ms?: number

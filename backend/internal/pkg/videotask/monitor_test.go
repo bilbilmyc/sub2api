@@ -108,3 +108,30 @@ func TestVideoConcurrencyAtomicAndCrashRecovery(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, r.Tasks)
 }
+
+func TestVideoTaskDetailedFailure(t *testing.T) {
+	for _, syncMode := range []bool{false, true} {
+		s, _ := testStore(t)
+		owner := Owner{1, 31, 14}
+		task, l, err := s.StartVideo(t.Context(), owner, "", nil, Info{Sync: syncMode})
+		require.NoError(t, err)
+		ctx := l.Context(t.Context())
+		sample := Sampling{Start: 0.2, End: 0.4, RequestedFPS: 60, FPS: 60, Planned: 12, Count: 0, Total: 12, Batch: 2}
+		RecordSampling(ctx, sample)
+		Diagnose(ctx, 502, "video_frame_read_failed")
+		_, generic := Extract(502, []byte("do not publish upstream response"))
+		require.NoError(t, l.Finish(t.Context(), nil, generic))
+		RecordSampling(ctx, Sampling{Total: 999})
+		report, err := s.Report(t.Context())
+		require.NoError(t, err)
+		require.Len(t, report.Tasks, 1)
+		require.Equal(t, "video_frame_read_failed", report.Tasks[0].Error)
+		require.Equal(t, "sampling", report.Tasks[0].Stage)
+		require.Equal(t, &sample, report.Tasks[0].Sampling)
+		if !syncMode {
+			got, err := s.Get(t.Context(), owner, task.ID)
+			require.NoError(t, err)
+			require.Equal(t, &Failure{"video_frame_read_failed", 502}, got.Error)
+		}
+	}
+}

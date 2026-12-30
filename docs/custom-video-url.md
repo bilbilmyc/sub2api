@@ -41,6 +41,34 @@ curl -fsS "$BASE_URL/v1/video/tasks/$TASK_ID" -H "Authorization: Bearer $SUB2_KE
 - Redis 只在排队期间保存加密的请求体和必要的来源信息，取出时删除。队列密钥从实例共用的 JWT 密钥派生，请保持一致。不会将 API Key 原文或 Cookie 写入队列。出队时复核用户、分组及 Key，再经过原来的鉴权和计费流程。变更密钥、撤销授权、链接过期可能导致排队任务失败。
 - URL 任务排队期间可由其他实例接手。旧的 `file_id` 文件在上传实例内存中保留 15 分钟，只由该实例执行，请等结果返回后再删除文件。部署前等已受理任务完成。执行中意外退出不会重复推理，执行开始约 16 分钟后会显示 `execution_interrupted`。Redis 数据丢失或提前淘汰会导致任务、结果和去重记录丢失。
 
+## 30 / 60 FPS 视频与抽帧
+
+使用直连 OpenAI OAuth 视频桥接时，上传原片即可。同步和异步共用同一套采样逻辑。**原片帧率**说明每秒有多少帧，**采样率**表示每秒希望交给模型多少帧。普通场景省略 `sampling_fps`，由模型根据问题选择时间范围和采样率。针对体育、快速转场等短片，可以在已有工具定义中指定目标采样率。
+
+```json
+"tools": [{"type": "video_read", "execution": "server", "sampling_fps": 60}]
+```
+
+- `sampling_fps` 是可选数字，范围 0.01 至 60，仅适用于 OAuth 视频桥接。直接中继上游 API Key 的账号不支持这个扩展。传给模型的工具仍只有开始时间、结束时间和帧率三个参数。可在问题里明确需要检查的时间段，例如「请重点检查 0 到 2.6 秒的动作变化」。模型选择的区间可能只覆盖原片的一部分。
+- 一次模型工具调用可以分成多个连续的半开区间，每批最多 12 帧。先按目标帧率分批，达到批次或容量预算时，会降低后续采样率以覆盖剩余时间范围。自动模式每次工具调用最多 5 批（60 帧）。指定采样率可以一次使用剩余的全部批次。两种模式均最多 4 轮工具调用，整条任务最多 15 批（180 帧），抽取的图片数据合计最多 16 MiB。已取画面的平均体积用于预估后续容量，突增仍可能触发容量限制。
+- 例如读取 0 到 2.6 秒，30 FPS 计划取 78 帧，60 FPS 计划取 156 帧。读取 60 秒时，即使指定 60 FPS，受 180 帧上限影响，整段平均最多每秒 3 帧。上游实际返回量可能更少。分批不会为每批再调用模型，但更多图片会增加等待时间和模型输入费用。
+- 同步查看 `output` 中的 `video_read_call`，异步查看 `result.video_reads[]`。`frames.count` 是该轮实际取帧数，`frames.requested_fps` 是目标，`frames.fps` 是最近一批采用的采样率。`frames.batches[]` 列出各批起止秒数、目标与采用的 FPS、计划数 `planned`、实取数 `count`、累计帧数 `total` 和任务内批号 `batch`。同一时间段重复读取会分别计数。
+- 视频任务详情显示最近一批采样和累计帧数。排查时按任务 ID 搜索应用日志。日志不写入签名 URL、画面、问题、模型原文或原始工具报错。历史任务没有这些额外数据。
+
+| 错误码 | 检查项 |
+| --- | --- |
+| `video_tool_missing` / `video_tool_protocol` / `video_tool_arguments` | 模型未调用工具、工具调用不完整或时间和帧率参数无效 |
+| `video_tool_limit` | 模型在读取次数用尽后继续请求读取 |
+| `video_no_frames` | 首次读取无画面，检查视频轨和起始位置 |
+| `video_frame_read_failed` | 取帧工具失败或返回的帧数据无效 |
+| `video_frame_budget` / `video_memory_limit` | 画面容量或共享工作内存不足，缩短范围或降低采样率 |
+| `video_model_response` / `video_inference_failed` | 模型响应格式不正确、推理请求或读取失败 |
+| `video_upstream_error` / `video_tool_unsupported` | 上游 HTTP 请求失败或该账号不支持视频工具 |
+
+首次无画面不返回猜测答案。已取到画面后遇到明确的空帧结果按片尾处理，其他中途错误直接结束任务，不重放付费推理。
+
+离线验收可在 `backend` 下执行 `go test -tags=video_ffmpeg -run '^TestVideoSamplingFFmpeg$' -count=1 -v ./internal/pkg/openaivideo`。需要本机有 FFmpeg，按时间段解码合成的 30 和 60 FPS MP4，逐帧对比连续解码结果。该测试不访问上游服务。
+
 ## 自动开放给 OpenAI 分组
 
 在 Sub2API 挂载的私有 relay JSON 中增加 `"public_all_openai_groups": true`，同时保留非空的 `GATEWAY_CODEX_VIDEO_URL_GROUP_IDS` 和原来的 `iam_rules`。先发布支持此选项的火山函数，再切换应用。旧配置省略该选项时继续使用原白名单。

@@ -171,7 +171,7 @@ func (q *Queue) Claim(ctx context.Context) (*Job, error) {
 	if err = json.Unmarshal(raw, &rec); err != nil {
 		return nil, err
 	}
-	lease := &Lease{store: q.store, key: key(owner, rec.ID), initial: raw, record: rec, tracker: &Tracker{q.store, token}}
+	lease := &Lease{store: q.store, key: key(owner, rec.ID), initial: raw, record: rec, tracker: &Tracker{store: q.store, token: token}}
 	plain, err := q.aead.Open(nil, nil, []byte(values[5]), []byte(token))
 	if err != nil {
 		if publishErr := lease.Finish(ctx, nil, &Failure{"queue_unavailable", 503}); publishErr != nil {

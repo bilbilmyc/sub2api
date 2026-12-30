@@ -206,7 +206,7 @@ func TestVideoFailsClosed(t *testing.T) {
 	}{
 		{strings.Replace(callBody, `:2}"`, `:2"`, 1), 0, nil},
 		{answerBody, 0, nil},
-		{strings.Replace(callBody, "6", "9", 1), 0, nil},
+		{strings.Replace(callBody, "6", "-1", 1), 0, nil},
 		{callBody, 1, errors.New("private upstream detail")},
 		{callBody, 4, nil},
 	} {
